@@ -62,16 +62,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     # TODO enable later and delete below
-    """
+    """"""
     args = SimpleNamespace(
-    target_start="2026-12-02T00:00:00+01:00",
+    target_start="2026-12-01T00:00:00+01:00",
     challenge_id="2",
-    save_payload=Path("payloads/payload_Target_2__2026-12-02_S1.json"),
+    save_payload=Path("payloads/payload_Target_2__2026-12-01_S1.json"),
     coeffs=Path("21_REG_final_models_coefficients.json"),
-    target="payload_Target_2__2026-12-02_S1"
+    target="payload_Target_2__2026-12-01_S8"
     )
-    """
-    args = parse_args()
+    
+    #args = parse_args()
 
     print("\n### 02_compute_payload.py is triggered with the following information:")
 
@@ -99,10 +99,10 @@ def main() -> None:
     # 2 distiguish the model type to use
     slot_code = str(args.target)[-2:]
 
-    if slot_code in {"S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8"}:
+    if slot_code in {"S1", "S2", "S3", "S4", "S5", "S6", "S7", }:
       selected_model = "M1__S1-8__V7_Gas*Gas"
-    #elif slot_code == "S8":
-    #  selected_model = "M3__S8__all_in_3"
+    elif slot_code == "S8":
+      selected_model = "M3__S8__all_in_3"
     else:
       raise ValueError(
           f"Unbekannter Slot '{slot_code}' in target='{args.target}'"
@@ -112,7 +112,7 @@ def main() -> None:
     payload["selected_model"] = selected_model
     print(f"Slot: {slot_code} -> Modell: {selected_model}")
 
-    # cut coefficients to the needed ones
+    # cut coefficients to the needed ones ##########################################################___#############################
     if selected_model == "M1__S1-8__V7_Gas*Gas":
         coeffs = coeffs["M1__S1-8__V7_Gas*Gas"]
         values = {k: 0 for k in coeffs}
@@ -185,9 +185,76 @@ def main() -> None:
             save_path=args.save_payload,
         )
         x=1
-      
+      ##########################################################################################____##################
     elif selected_model == "M3__S8__all_in_3":
         coeffs = coeffs["M3__S8__all_in_3"]
+        values = {k: 0 for k in coeffs}
+
+        # 'const'
+        values["const"] = get__const()
+
+        # 'price_sdac_d-7__eur_pro_mwh'
+        values["price_sdac_d-7__eur_pro_mwh"] = get__price_sdac_d_7__eur_pro_mwh(args.target_start)
+
+        # 'price_sdac_d-2__eur_pro_mwh'
+        values["price_sdac_d-2__eur_pro_mwh"] = get__price_sdac_d_2__eur_pro_mwh(args.target_start)
+
+        # 'price_sdac_d-1__eur_pro_mwh'
+        values["price_sdac_d-1__eur_pro_mwh"] = get__price_sdac_d_1__eur_pro_mwh(args.target_start)
+
+        # "price_exaa_d_W26toNOW_eur_pro_mwh"
+        values["price_exaa_d_W26toNOW__eur_pro_mwh"] = get__price_exaa_d_W26toNOW__eur_pro_mwh(args.target_start)
+
+        # 'time_since_midnight__minutes'
+        values["time_since_midnight__minutes"] = get__time_since_midnight__minutes()
+
+        # get dwd_data
+        target_folder_name = get_dwd_forcast(args.target_start, slot_code)
+
+        # 'sun_is_rising__dummy'
+        values["sun_is_rising__dummy"] = get__sun_is_rising__dummy()
+
+        # 'sun_is_falling__dummy'
+        values["sun_is_falling__dummy"] = get__sun_is_falling__dummy()
+
+        # 'sun_is_rising__dummy___X___solar_global__W_pro_qm'
+        values["sun_is_rising__dummy___X__solar_global__W_pro_qm"] = (
+            get__sun_is_rising__dummy___X__solar_global__W_pro_qm(
+                target_folder_name,
+                values,
+                args.target_start,
+                slot_code,
+                    )
+                )
+        # 'sun_is_falling__dummy___X___solar_global__W_pro_qm2'
+        values["sun_is_falling__dummy___X__solar_global__W_pro_qm2"] = (
+            get__sun_is_falling__dummy___X__solar_global__W_pro_qm2(
+                    target_folder_name,
+                    values,
+                    args.target_start,
+                    slot_code,
+                )
+            )
+        # 'wind_ges__m_pro_s'
+        values["wind_ges__m_pro_s"] = get__wind_ges__m_pro_s(target_folder_name, args.target_start, slot_code)
+
+        # load forcast
+
+        # 't2m_gradCelsius'
+        values["t2m_gradCelsius"] = get__t2m_gradCelsius(target_folder_name, args.target, slot_code)
+
+        # 'ttfexp2_price_eur_mwh2'
+        values["ttfexp2_price_eur_mwh2"] = get__ttfexp2_price_eur_mwh2()
+
+        # LAST PART -> SAVE
+        # payload berechnen und speichern
+        # payload berechnen und speichern
+        compute_and_save_payload(
+            payload=payload,
+            coeffs=coeffs,
+            values=values,
+            save_path=args.save_payload,
+        )
 
     # 3 download needed data
     # 4 for every 96 time steps, beginning from 1st to 96th: compute the forecast and append to payload["values"]  
@@ -319,6 +386,244 @@ def get__price_sdac_d_7__eur_pro_mwh(
     else:
       raise RuntimeError(
           f"ENTSO-E SDAC D-7 Abruf für {d7_start_utc.date()} fehlgeschlagen:"
+          f" {exc}"
+      ) from exc
+
+  return {step: float(s_sdac.iloc[step - 1]) for step in range(1, 97)}
+
+
+def get__price_sdac_d_2__eur_pro_mwh(
+    target_start: str | pd.Timestamp,
+    fallback_series: pd.Series | None = None,
+) -> dict[int, float]:
+  print("get__price_sdac_d_2__eur_pro_mwh")
+
+  load_dotenv()
+  api_key = os.getenv("ENTSOE_API_KEY")
+  if not api_key:
+    raise RuntimeError("ENTSOE_API_KEY fehlt in der Umgebung / .env.")
+
+  cleaned_start = re.sub(
+      r"^(\d{4})_(\d{2})_(\d{2})",
+      r"\1-\2-\3",
+      str(target_start).strip(),
+  )
+  start_ts = pd.Timestamp(cleaned_start)
+
+  if start_ts.tzinfo is None:
+    start_ts = start_ts.tz_localize("Europe/Berlin")
+
+  d2_start_utc = (start_ts - timedelta(days=2)).tz_convert("UTC")
+  d2_end_utc = d2_start_utc + timedelta(days=1)
+
+  print(
+      f"[SDAC D-2] target_start={start_ts} | "
+      f"D-2 Tag (UTC)={d2_start_utc.date()} | "
+      f"Fenster={d2_start_utc} bis {d2_end_utc} (exklusiv)"
+  )
+
+  idx_96_utc = pd.date_range(
+      d2_start_utc, d2_end_utc, freq="15min", tz="UTC", inclusive="left"
+  )
+
+  try:
+    raw = EntsoeRawClient(api_key=api_key)
+    xml_bytes = raw.query_day_ahead_prices(
+        "DE_LU",
+        start=d2_start_utc - timedelta(days=1),
+        end=d2_end_utc + timedelta(days=1),
+    )
+    root = ET.fromstring(xml_bytes)
+    ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
+
+    rows_sdac: dict[pd.Timestamp, float] = {}
+    for ts in root.findall(".//ns:TimeSeries", ns):
+      seq = (
+          ts.findtext(
+              ".//ns:classificationSequence_AttributeInstanceComponent.position",
+              namespaces=ns,
+          )
+          or "1"
+      )
+      if seq != "1":
+        continue
+      for period in ts.findall(".//ns:Period", ns):
+        if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
+          continue
+        t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
+        if not t0_raw:
+          continue
+        t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
+        for pt in period.findall("ns:Point", ns):
+          pos_txt = pt.findtext("ns:position", namespaces=ns)
+          val_txt = pt.findtext("ns:price.amount", namespaces=ns)
+          if pos_txt is None or val_txt is None:
+            continue
+          pos = int(pos_txt) - 1
+          rows_sdac[t0 + pos * timedelta(minutes=15)] = float(val_txt)
+
+    if not rows_sdac:
+      raise ValueError(
+          f"Keine PT15M-SDAC-Werte (seq=1) von ENTSO-E für {d2_start_utc.date()}"
+          " erhalten."
+      )
+
+    s_sdac = pd.Series(rows_sdac, dtype="float64").sort_index()
+    s_sdac = (
+        s_sdac[~s_sdac.index.duplicated(keep="first")]
+        .reindex(idx_96_utc)
+        .ffill()
+        .bfill()
+    )
+
+    if s_sdac.isna().any() or len(s_sdac) != 96:
+      raise ValueError(
+          f"Unvollständige 96er-Serie für {d2_start_utc.date()} (Länge="
+          f"{len(s_sdac)}, NaNs={int(s_sdac.isna().sum())})."
+      )
+
+  except Exception as exc:
+    if fallback_series is not None and not fallback_series.empty:
+      print(
+          f"[SDAC D-2] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
+          " fallback_series."
+      )
+      fb = fallback_series.copy()
+      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
+      s_sdac = (
+          fb[~fb.index.duplicated(keep="first")]
+          .sort_index()
+          .reindex(idx_96_utc)
+          .ffill()
+          .bfill()
+      )
+      if s_sdac.isna().any() or len(s_sdac) != 96:
+        raise RuntimeError(
+            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
+            f" {d2_start_utc.date()}."
+        ) from exc
+    else:
+      raise RuntimeError(
+          f"ENTSO-E SDAC D-2 Abruf für {d2_start_utc.date()} fehlgeschlagen:"
+          f" {exc}"
+      ) from exc
+
+  return {step: float(s_sdac.iloc[step - 1]) for step in range(1, 97)}
+
+
+def get__price_sdac_d_1__eur_pro_mwh(
+    target_start: str | pd.Timestamp,
+    fallback_series: pd.Series | None = None,
+) -> dict[int, float]:
+  print("get__price_sdac_d_1__eur_pro_mwh")
+
+  load_dotenv()
+  api_key = os.getenv("ENTSOE_API_KEY")
+  if not api_key:
+    raise RuntimeError("ENTSOE_API_KEY fehlt in der Umgebung / .env.")
+
+  cleaned_start = re.sub(
+      r"^(\d{4})_(\d{2})_(\d{2})",
+      r"\1-\2-\3",
+      str(target_start).strip(),
+  )
+  start_ts = pd.Timestamp(cleaned_start)
+
+  if start_ts.tzinfo is None:
+    start_ts = start_ts.tz_localize("Europe/Berlin")
+
+  d1_start_utc = (start_ts - timedelta(days=1)).tz_convert("UTC")
+  d1_end_utc = d1_start_utc + timedelta(days=1)
+
+  print(
+      f"[SDAC D-1] target_start={start_ts} | "
+      f"D-1 Tag (UTC)={d1_start_utc.date()} | "
+      f"Fenster={d1_start_utc} bis {d1_end_utc} (exklusiv)"
+  )
+
+  idx_96_utc = pd.date_range(
+      d1_start_utc, d1_end_utc, freq="15min", tz="UTC", inclusive="left"
+  )
+
+  try:
+    raw = EntsoeRawClient(api_key=api_key)
+    xml_bytes = raw.query_day_ahead_prices(
+        "DE_LU",
+        start=d1_start_utc - timedelta(days=1),
+        end=d1_end_utc + timedelta(days=1),
+    )
+    root = ET.fromstring(xml_bytes)
+    ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
+
+    rows_sdac: dict[pd.Timestamp, float] = {}
+    for ts in root.findall(".//ns:TimeSeries", ns):
+      seq = (
+          ts.findtext(
+              ".//ns:classificationSequence_AttributeInstanceComponent.position",
+              namespaces=ns,
+          )
+          or "1"
+      )
+      if seq != "1":
+        continue
+      for period in ts.findall(".//ns:Period", ns):
+        if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
+          continue
+        t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
+        if not t0_raw:
+          continue
+        t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
+        for pt in period.findall("ns:Point", ns):
+          pos_txt = pt.findtext("ns:position", namespaces=ns)
+          val_txt = pt.findtext("ns:price.amount", namespaces=ns)
+          if pos_txt is None or val_txt is None:
+            continue
+          pos = int(pos_txt) - 1
+          rows_sdac[t0 + pos * timedelta(minutes=15)] = float(val_txt)
+
+    if not rows_sdac:
+      raise ValueError(
+          f"Keine PT15M-SDAC-Werte (seq=1) von ENTSO-E für {d1_start_utc.date()}"
+          " erhalten."
+      )
+
+    s_sdac = pd.Series(rows_sdac, dtype="float64").sort_index()
+    s_sdac = (
+        s_sdac[~s_sdac.index.duplicated(keep="first")]
+        .reindex(idx_96_utc)
+        .ffill()
+        .bfill()
+    )
+
+    if s_sdac.isna().any() or len(s_sdac) != 96:
+      raise ValueError(
+          f"Unvollständige 96er-Serie für {d1_start_utc.date()} (Länge="
+          f"{len(s_sdac)}, NaNs={int(s_sdac.isna().sum())})."
+      )
+
+  except Exception as exc:
+    if fallback_series is not None and not fallback_series.empty:
+      print(
+          f"[SDAC D-1] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
+          " fallback_series."
+      )
+      fb = fallback_series.copy()
+      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
+      s_sdac = (
+          fb[~fb.index.duplicated(keep="first")]
+          .sort_index()
+          .reindex(idx_96_utc)
+          .ffill()
+          .bfill()
+      )
+      if s_sdac.isna().any() or len(s_sdac) != 96:
+        raise RuntimeError(
+            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
+            f" {d1_start_utc.date()}."
+        ) from exc
+    else:
+      raise RuntimeError(
+          f"ENTSO-E SDAC D-1 Abruf für {d1_start_utc.date()} fehlgeschlagen:"
           f" {exc}"
       ) from exc
 
@@ -616,6 +921,165 @@ def get__ttfexp2_price_eur_mwh2() -> dict[int, float]:
   raise RuntimeError(
       "Konnte keinen aktuellen TTF=F-Preis über yfinance abrufen."
   )
+
+
+def get__ttf_price_eur_mwh2() -> dict[int, float]:
+  print("get__ttf_price_eur_mwh2")
+  ticker = yf.Ticker("TTF=F")
+
+  # Neuesten Kursstand über Tages-/Intraday-Historie ziehen
+  hist = ticker.history(period="5d", interval="1d")
+  if hist is not None and not hist.empty and "Close" in hist.columns:
+    closes = hist["Close"].dropna()
+    if not closes.empty:
+      latest_price = float(closes.iloc[-1])
+      latest_dt = pd.Timestamp(closes.index[-1])
+      print(
+          f"[TTF=F] Letzter Kursstand: {latest_price:.4f} EUR/MWh"
+          f" (Stand: {latest_dt})"
+      )
+      return {step: latest_price for step in range(1, 97)}
+
+  # Fallback auf fast_info, falls history leer ist
+  fast = getattr(ticker, "fast_info", None)
+  last_price = fast.get("lastPrice") if fast else None
+  if last_price is not None:
+    latest_price = float(last_price)
+    print(f"[TTF=F] Letzter Kursstand (fast_info): {latest_price:.4f} EUR/MWh")
+    return {step: latest_price for step in range(1, 97)}
+
+  raise RuntimeError(
+      "Konnte keinen aktuellen TTF=F-Preis über yfinance abrufen."
+  )
+
+
+def get__price_exaa_d_W26toNOW__eur_pro_mwh(
+    target_start: str | pd.Timestamp,
+    fallback_series: pd.Series | None = None,
+) -> dict[int, float]:
+  print("get__price_exaa_d_W26toNOW_eur_pro_mwh")
+
+  load_dotenv()
+  api_key = os.getenv("ENTSOE_API_KEY")
+  if not api_key:
+    raise RuntimeError("ENTSOE_API_KEY fehlt in der Umgebung / .env.")
+
+  cleaned_start = re.sub(
+      r"^(\d{4})_(\d{2})_(\d{2})",
+      r"\1-\2-\3",
+      str(target_start).strip(),
+  )
+  start_ts = pd.Timestamp(cleaned_start)
+
+  if start_ts.tzinfo is None:
+    start_ts = start_ts.tz_localize("Europe/Berlin")
+  else:
+    start_ts = start_ts.tz_convert("Europe/Berlin")
+
+  # Genau den Kalendertag von target_start (00:00 Uhr Europe/Berlin bis +1 Tag) nehmen
+  day_start_berlin = start_ts.normalize()
+  day_end_berlin = day_start_berlin + timedelta(days=1)
+
+  day_start_utc = day_start_berlin.tz_convert("UTC")
+  day_end_utc = day_end_berlin.tz_convert("UTC")
+
+  print(
+      f"[EXAA W26toNOW] target_start={start_ts} | "
+      f"Target-Tag={day_start_berlin.date()} | "
+      f"Fenster (UTC)={day_start_utc} bis {day_end_utc} (exklusiv)"
+  )
+
+  idx_96_utc = pd.date_range(
+      day_start_utc,
+      day_end_utc,
+      freq="15min",
+      tz="UTC",
+      inclusive="left",
+  )
+
+  try:
+    raw = EntsoeRawClient(api_key=api_key)
+    xml_bytes = raw.query_day_ahead_prices(
+        "DE_LU",
+        start=day_start_utc - timedelta(days=1),
+        end=day_end_utc + timedelta(days=1),
+    )
+    root = ET.fromstring(xml_bytes)
+    ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
+
+    rows_exaa: dict[pd.Timestamp, float] = {}
+    for ts in root.findall(".//ns:TimeSeries", ns):
+      seq = (
+          ts.findtext(
+              ".//ns:classificationSequence_AttributeInstanceComponent.position",
+              namespaces=ns,
+          )
+          or "1"
+      )
+      if seq != "2":
+        continue
+      for period in ts.findall(".//ns:Period", ns):
+        if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
+          continue
+        t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
+        if not t0_raw:
+          continue
+        t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
+        for pt in period.findall("ns:Point", ns):
+          pos_txt = pt.findtext("ns:position", namespaces=ns)
+          val_txt = pt.findtext("ns:price.amount", namespaces=ns)
+          if pos_txt is None or val_txt is None:
+            continue
+          pos = int(pos_txt) - 1
+          rows_exaa[t0 + pos * timedelta(minutes=15)] = float(val_txt)
+
+    if not rows_exaa:
+      raise ValueError(
+          "Keine PT15M-EXAA-Werte (seq=2) von ENTSO-E für"
+          f" {day_start_berlin.date()} erhalten."
+      )
+
+    s_exaa = pd.Series(rows_exaa, dtype="float64").sort_index()
+    s_exaa = (
+        s_exaa[~s_exaa.index.duplicated(keep="first")]
+        .reindex(idx_96_utc)
+        .ffill()
+        .bfill()
+    )
+
+    if s_exaa.isna().any() or len(s_exaa) != 96:
+      raise ValueError(
+          f"Unvollständige 96er-Serie für {day_start_berlin.date()} (Länge="
+          f"{len(s_exaa)}, NaNs={int(s_exaa.isna().sum())})."
+      )
+
+  except Exception as exc:
+    if fallback_series is not None and not fallback_series.empty:
+      print(
+          f"[EXAA W26toNOW] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
+          " fallback_series."
+      )
+      fb = fallback_series.copy()
+      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
+      s_exaa = (
+          fb[~fb.index.duplicated(keep="first")]
+          .sort_index()
+          .reindex(idx_96_utc)
+          .ffill()
+          .bfill()
+      )
+      if s_exaa.isna().any() or len(s_exaa) != 96:
+        raise RuntimeError(
+            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
+            f" {day_start_berlin.date()}."
+        ) from exc
+    else:
+      raise RuntimeError(
+          f"ENTSO-E EXAA Abruf für {day_start_berlin.date()} fehlgeschlagen:"
+          f" {exc}"
+      ) from exc
+
+  return {step: float(s_exaa.iloc[step - 1]) for step in range(1, 97)}
 
 ################
 ### DWD download and processing
