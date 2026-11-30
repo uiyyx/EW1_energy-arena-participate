@@ -1,0 +1,1050 @@
+import argparse
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from datetime import date, datetime
+import re
+import pandas as pd
+from datetime import timedelta
+import os
+import xml.etree.ElementTree as ET
+from dotenv import load_dotenv
+from entsoe import EntsoeRawClient
+import yfinance as yf
+import bz2
+from urllib.parse import urljoin
+import numpy as np
+import requests
+import xarray as xr
+from urllib.parse import urljoin
+import xarray as xr
+import cfgrib
+import shutil
+import math
+
+
+def parse_args() -> argparse.Namespace:
+  parser = argparse.ArgumentParser(
+      description="Berechnet die Payload für einen Zielzeitpunkt."
+  )
+  parser.add_argument(
+      "--target_start",
+      type=str,
+      required=True,
+      help="Zielzeitpunkt im ISO-Format",
+  )
+  parser.add_argument(
+      "--challenge_id",
+      type=str,
+      required=True,
+      help="ID der Challenge",
+  )
+  parser.add_argument(
+      "--save_payload",
+      type=Path,
+      required=True,
+      help="Zieldateipfad für die Payload-JSON",
+  )
+  parser.add_argument(
+      "--coeffs",
+      type=Path,
+      required=True,
+      help="Pfad zur JSON-Datei mit den Modellkoeffizienten",
+  )
+  parser.add_argument(
+      "--target",
+      type=Path,
+      required=True,
+      help="enthält die target-submission-info",
+  )
+  return parser.parse_args()
+
+
+def main() -> None:
+    # TODO enable later and delete below
+    """
+    args = SimpleNamespace(
+    target_start="2026-12-02T00:00:00+01:00",
+    challenge_id="2",
+    save_payload=Path("payloads/payload_Target_2__2026-12-02_S1.json"),
+    coeffs=Path("21_REG_final_models_coefficients.json"),
+    target="payload_Target_2__2026-12-02_S1"
+    )
+    """
+    args = parse_args()
+
+    print("\n### 02_compute_payload.py is triggered with the following information:")
+
+    print(f"target_start: {args.target_start}")
+    print(f"challenge_id: {args.challenge_id}")
+    print(f"save_payload: {args.save_payload}")
+    print(f"coeffs:       {args.coeffs}")
+    print(f"target:       {args.target}")
+
+    coeffs_data = json.loads(args.coeffs.read_text(encoding="utf-8"))
+    print(f"Geladene Modelle in coeffs: {list(coeffs_data.keys())}")
+
+    # initial, "empty" generation of the payload dict
+    payload = {
+    "challenge_id": args.challenge_id,
+    "target_start": args.target_start,
+    #"available_models": list(coeffs_data.keys()),
+    "values": []
+    }
+ 
+    # 1 load the coefficients
+    coeffs = json.loads(args.coeffs.read_text(encoding="utf-8"))
+    print(f"Geladene Modelle in coeffs: {list(coeffs_data.keys())}")
+
+    # 2 distiguish the model type to use
+    slot_code = str(args.target)[-2:]
+
+    if slot_code in {"S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8"}:
+      selected_model = "M1__S1-8__V7_Gas*Gas"
+    #elif slot_code == "S8":
+    #  selected_model = "M3__S8__all_in_3"
+    else:
+      raise ValueError(
+          f"Unbekannter Slot '{slot_code}' in target='{args.target}'"
+      )
+
+    # user feedback
+    payload["selected_model"] = selected_model
+    print(f"Slot: {slot_code} -> Modell: {selected_model}")
+
+    # cut coefficients to the needed ones
+    if selected_model == "M1__S1-8__V7_Gas*Gas":
+        coeffs = coeffs["M1__S1-8__V7_Gas*Gas"]
+        values = {k: 0 for k in coeffs}
+
+        # 'const'
+        values["const"] = get__const()
+
+        # 'price_sdac_d-7__eur_pro_mwh'
+        values["price_sdac_d-7__eur_pro_mwh"] = get__price_sdac_d_7__eur_pro_mwh(args.target_start)
+
+        # 'time_since_midnight__minutes'
+        values["time_since_midnight__minutes"] = get__time_since_midnight__minutes()
+
+        # get dwd_data
+        target_folder_name = get_dwd_forcast(args.target_start, slot_code)
+
+        # 'sun_is_rising__dummy'
+        values["sun_is_rising__dummy"] = get__sun_is_rising__dummy()
+
+        # 'sun_is_falling__dummy'
+        values["sun_is_falling__dummy"] = get__sun_is_falling__dummy()
+
+        # 'sun_is_rising__dummy___X___solar_global__W_pro_qm'
+        values["sun_is_rising__dummy___X__solar_global__W_pro_qm"] = (
+            get__sun_is_rising__dummy___X__solar_global__W_pro_qm(
+                target_folder_name,
+                values,
+                args.target_start,
+                slot_code,
+                    )
+                )
+        # 'sun_is_falling__dummy___X___solar_global__W_pro_qm2'
+        values["sun_is_falling__dummy___X__solar_global__W_pro_qm2"] = (
+            get__sun_is_falling__dummy___X__solar_global__W_pro_qm2(
+                    target_folder_name,
+                    values,
+                    args.target_start,
+                    slot_code,
+                )
+            )
+        # 'wind_ges__m_pro_s'
+        values["wind_ges__m_pro_s"] = get__wind_ges__m_pro_s(target_folder_name, args.target_start, slot_code)
+
+        # get the weekday dummys
+        weekday_names = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        ]
+
+        for day in range(6):
+            key = f"is_{weekday_names[day]}__dummy"
+            values[key] = get__weekday__dummy(args.target, day)
+
+        # 't2m_gradCelsius'
+        values["t2m_gradCelsius"] = get__t2m_gradCelsius(target_folder_name, args.target, slot_code)
+
+        # 'ttfexp2_price_eur_mwh2'
+        values["ttfexp2_price_eur_mwh2"] = get__ttfexp2_price_eur_mwh2()
+
+        # payload berechnen und speichern
+        # payload berechnen und speichern
+        compute_and_save_payload(
+            payload=payload,
+            coeffs=coeffs,
+            values=values,
+            save_path=args.save_payload,
+        )
+        x=1
+      
+    elif selected_model == "M3__S8__all_in_3":
+        coeffs = coeffs["M3__S8__all_in_3"]
+
+    # 3 download needed data
+    # 4 for every 96 time steps, beginning from 1st to 96th: compute the forecast and append to payload["values"]  
+
+
+
+    # saves the payload
+    args.save_payload.parent.mkdir(parents=True, exist_ok=True)
+    args.save_payload.write_text(
+        json.dumps(payload, indent=2), encoding="utf-8"
+    )
+    print(f"Gespeichert nach: {args.save_payload}")
+
+def get__const():
+  print("get__const")
+  return 1
+
+
+def get__price_sdac_d_7__eur_pro_mwh(
+    target_start: str | pd.Timestamp,
+    fallback_series: pd.Series | None = None,
+) -> dict[int, float]:
+  print("get__price_sdac_d_7__eur_pro_mwh")
+  
+  load_dotenv()
+  api_key = os.getenv("ENTSOE_API_KEY")
+  if not api_key:
+    raise RuntimeError("ENTSOE_API_KEY fehlt in der Umgebung / .env.")
+
+  cleaned_start = re.sub(
+    r"^(\d{4})_(\d{2})_(\d{2})",
+    r"\1-\2-\3",
+    str(target_start).strip(),
+)
+  start_ts = pd.Timestamp(cleaned_start)
+
+  if start_ts.tzinfo is None:
+    start_ts = start_ts.tz_localize("Europe/Berlin")
+
+  d7_start_utc = (start_ts - timedelta(days=7)).tz_convert("UTC")
+  d7_end_utc = d7_start_utc + timedelta(days=1)
+
+  print(
+      f"[SDAC D-7] target_start={start_ts} | "
+      f"D-7 Tag (UTC)={d7_start_utc.date()} | "
+      f"Fenster={d7_start_utc} bis {d7_end_utc} (exklusiv)"
+  )
+
+  idx_96_utc = pd.date_range(
+      d7_start_utc, d7_end_utc, freq="15min", tz="UTC", inclusive="left"
+  )
+
+  try:
+    raw = EntsoeRawClient(api_key=api_key)
+    xml_bytes = raw.query_day_ahead_prices(
+        "DE_LU",
+        start=d7_start_utc - timedelta(days=1),
+        end=d7_end_utc + timedelta(days=1),
+    )
+    root = ET.fromstring(xml_bytes)
+    ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
+
+    rows_sdac: dict[pd.Timestamp, float] = {}
+    for ts in root.findall(".//ns:TimeSeries", ns):
+      seq = (
+          ts.findtext(
+              ".//ns:classificationSequence_AttributeInstanceComponent.position",
+              namespaces=ns,
+          )
+          or "1"
+      )
+      if seq != "1":
+        continue
+      for period in ts.findall(".//ns:Period", ns):
+        if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
+          continue
+        t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
+        if not t0_raw:
+          continue
+        t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
+        for pt in period.findall("ns:Point", ns):
+          pos_txt = pt.findtext("ns:position", namespaces=ns)
+          val_txt = pt.findtext("ns:price.amount", namespaces=ns)
+          if pos_txt is None or val_txt is None:
+            continue
+          pos = int(pos_txt) - 1
+          rows_sdac[t0 + pos * timedelta(minutes=15)] = float(val_txt)
+
+    if not rows_sdac:
+      raise ValueError(
+          f"Keine PT15M-SDAC-Werte (seq=1) von ENTSO-E für {d7_start_utc.date()}"
+          " erhalten."
+      )
+
+    s_sdac = pd.Series(rows_sdac, dtype="float64").sort_index()
+    s_sdac = (
+        s_sdac[~s_sdac.index.duplicated(keep="first")]
+        .reindex(idx_96_utc)
+        .ffill()
+        .bfill()
+    )
+
+    if s_sdac.isna().any() or len(s_sdac) != 96:
+      raise ValueError(
+          f"Unvollständige 96er-Serie für {d7_start_utc.date()} (Länge="
+          f"{len(s_sdac)}, NaNs={int(s_sdac.isna().sum())})."
+      )
+
+  except Exception as exc:
+    if fallback_series is not None and not fallback_series.empty:
+      print(
+          f"[SDAC D-7] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
+          " fallback_series."
+      )
+      fb = fallback_series.copy()
+      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
+      s_sdac = (
+          fb[~fb.index.duplicated(keep="first")]
+          .sort_index()
+          .reindex(idx_96_utc)
+          .ffill()
+          .bfill()
+      )
+      if s_sdac.isna().any() or len(s_sdac) != 96:
+        raise RuntimeError(
+            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
+            f" {d7_start_utc.date()}."
+        ) from exc
+    else:
+      raise RuntimeError(
+          f"ENTSO-E SDAC D-7 Abruf für {d7_start_utc.date()} fehlgeschlagen:"
+          f" {exc}"
+      ) from exc
+
+  return {step: float(s_sdac.iloc[step - 1]) for step in range(1, 97)}
+
+
+def get__time_since_midnight__minutes() -> dict[int, int]:
+  print("get__time_since_midnight__minutes")
+  return {step: (step - 1) * 15 for step in range(1, 97)}
+
+
+def get__sun_is_rising__dummy() -> dict[int, int]:
+  print("get__sun_is_rising__dummy")
+  result: dict[int, int] = {}
+  for step in range(1, 97):
+    minute_of_day = (step - 1) * 15
+    result[step] = 1 if 360 <= minute_of_day <= 750 else 0
+  return result
+
+
+def get__sun_is_falling__dummy() -> dict[int, int]:
+  print("get__sun_is_falling__dummy")
+  result: dict[int, int] = {}
+  for step in range(1, 97):
+    minute_of_day = (step - 1) * 15
+    result[step] = 1 if 750 < minute_of_day < 1140 else 0
+  return result
+
+
+def get__sun_is_rising__dummy___X__solar_global__W_pro_qm(
+    target_folder_name: str,
+    values: dict,
+    target_start: str | datetime | None = None,
+    slot_code: str | None = None,
+    process_root: str | Path = "prod/process_data",
+    expected_steps: int = 96,
+) -> list[float]:
+  """Lädt aswdifd_s.json und aswdir_s.json aus <process_root>/<target_folder_name>/,
+    summiert sie pro Timestamp zu solar_global_W_pro_qm und multipliziert das Ergebnis
+    mit values['sun_is_rising__dummy'] für alle 96 Zeitschritte."""
+  print("get__sun_is_rising__dummy___X___solar_global__W_pro_qm")
+
+  folder_path = Path(process_root) / target_folder_name
+
+  diff_path = folder_path / "aswdifd_s.json"
+  dir_path = folder_path / "aswdir_s.json"
+
+  if not diff_path.exists():
+    raise FileNotFoundError(f"Verarbeitete JSON-Datei nicht gefunden: {diff_path}")
+  if not dir_path.exists():
+    raise FileNotFoundError(f"Verarbeitete JSON-Datei nicht gefunden: {dir_path}")
+
+  diff_data = json.loads(diff_path.read_text(encoding="utf-8"))
+  dir_data = json.loads(dir_path.read_text(encoding="utf-8"))
+
+  if isinstance(diff_data, dict) and isinstance(dir_data, dict):
+    # Falls beide Dicts denselben Timestamp-Schlüsselsatz haben, sauber nach Keys abgleichen
+    common_keys = list(diff_data.keys())
+    if set(common_keys) != set(dir_data.keys()):
+      raise ValueError(
+          "Zeitstempel zwischen aswdifd_s.json und aswdir_s.json stimmen nicht"
+          " überein."
+      )
+    diff_raw = [float(diff_data[k]) for k in common_keys]
+    dir_raw = [float(dir_data[k]) for k in common_keys]
+  elif isinstance(diff_data, list) and isinstance(dir_data, list):
+    diff_raw = [float(v) for v in diff_data]
+    dir_raw = [float(v) for v in dir_data]
+  else:
+    raise ValueError(
+        "Unerwartetes oder unterschiedliches JSON-Format in"
+        f" '{diff_path}' / '{dir_path}'."
+    )
+
+  if len(diff_raw) != expected_steps or len(dir_raw) != expected_steps:
+    raise ValueError(
+        f"Erwartet wurden {expected_steps} Werte pro Strahlungsdatei, "
+        f"gefunden wurden {len(diff_raw)} (aswdifd_s) und {len(dir_raw)}"
+        " (aswdir_s)."
+    )
+
+  solar_global_W_pro_qm = [
+      round(max(0.0, d_val) + max(0.0, i_val), 6)
+      for d_val, i_val in zip(diff_raw, dir_raw)
+  ]
+
+  if "sun_is_rising__dummy" not in values:
+    raise KeyError("Schlüssel 'sun_is_rising__dummy' fehlt in 'values'.")
+
+  sun_is_rising_dummy = values["sun_is_rising__dummy"]
+  if isinstance(sun_is_rising_dummy, dict):
+    sun_dummy_vals = [float(v) for v in sun_is_rising_dummy.values()]
+  elif isinstance(sun_is_rising_dummy, (list, tuple)):
+    sun_dummy_vals = [float(v) for v in sun_is_rising_dummy]
+  else:
+    raise ValueError(
+        "Unerwarteter Typ für values['sun_is_rising__dummy']: "
+        f"{type(sun_is_rising_dummy).__name__}"
+    )
+
+  if len(sun_dummy_vals) != expected_steps:
+    raise ValueError(
+        f"Erwartet wurden {expected_steps} Werte in"
+        f" values['sun_is_rising__dummy'], gefunden wurden"
+        f" {len(sun_dummy_vals)}."
+    )
+
+  return [
+      round(dummy * global_val, 6)
+      for dummy, global_val in zip(sun_dummy_vals, solar_global_W_pro_qm)
+  ]
+
+
+def get__sun_is_falling__dummy___X__solar_global__W_pro_qm2(
+    target_folder_name: str,
+    values: dict,
+    target_start: str | datetime | None = None,
+    slot_code: str | None = None,
+    process_root: str | Path = "prod/process_data",
+    expected_steps: int = 96,
+) -> list[float]:
+  """Lädt aswdifd_s.json und aswdir_s.json aus <process_root>/<target_folder_name>/,
+    summiert sie pro Timestamp zu solar_global_W_pro_qm und multipliziert das Ergebnis
+    mit values['sun_is_falling__dummy'] für alle 96 Zeitschritte."""
+  print("get__sun_is_falling__dummy___X___solar_global__W_pro_qm2")
+
+  folder_path = Path(process_root) / target_folder_name
+
+  diff_path = folder_path / "aswdifd_s.json"
+  dir_path = folder_path / "aswdir_s.json"
+
+  if not diff_path.exists():
+    raise FileNotFoundError(f"Verarbeitete JSON-Datei nicht gefunden: {diff_path}")
+  if not dir_path.exists():
+    raise FileNotFoundError(f"Verarbeitete JSON-Datei nicht gefunden: {dir_path}")
+
+  diff_data = json.loads(diff_path.read_text(encoding="utf-8"))
+  dir_data = json.loads(dir_path.read_text(encoding="utf-8"))
+
+  if isinstance(diff_data, dict) and isinstance(dir_data, dict):
+    common_keys = list(diff_data.keys())
+    if set(common_keys) != set(dir_data.keys()):
+      raise ValueError(
+          "Zeitstempel zwischen aswdifd_s.json und aswdir_s.json stimmen nicht"
+          " überein."
+      )
+    diff_raw = [float(diff_data[k]) for k in common_keys]
+    dir_raw = [float(dir_data[k]) for k in common_keys]
+  elif isinstance(diff_data, list) and isinstance(dir_data, list):
+    diff_raw = [float(v) for v in diff_data]
+    dir_raw = [float(v) for v in dir_data]
+  else:
+    raise ValueError(
+        "Unerwartetes oder unterschiedliches JSON-Format in"
+        f" '{diff_path}' / '{dir_path}'."
+    )
+
+  if len(diff_raw) != expected_steps or len(dir_raw) != expected_steps:
+    raise ValueError(
+        f"Erwartet wurden {expected_steps} Werte pro Strahlungsdatei, "
+        f"gefunden wurden {len(diff_raw)} (aswdifd_s) und {len(dir_raw)}"
+        " (aswdir_s)."
+    )
+
+  solar_global_W_pro_qm = [
+      round(max(0.0, d_val) + max(0.0, i_val), 6)
+      for d_val, i_val in zip(diff_raw, dir_raw)
+  ]
+
+  if "sun_is_falling__dummy" not in values:
+    raise KeyError("Schlüssel 'sun_is_falling__dummy' fehlt in 'values'.")
+
+  sun_is_falling_dummy = values["sun_is_falling__dummy"]
+  if isinstance(sun_is_falling_dummy, dict):
+    sun_dummy_vals = [float(v) for v in sun_is_falling_dummy.values()]
+  elif isinstance(sun_is_falling_dummy, (list, tuple)):
+    sun_dummy_vals = [float(v) for v in sun_is_falling_dummy]
+  else:
+    raise ValueError(
+        "Unerwarteter Typ für values['sun_is_falling__dummy']: "
+        f"{type(sun_is_falling_dummy).__name__}"
+    )
+
+  if len(sun_dummy_vals) != expected_steps:
+    raise ValueError(
+        f"Erwartet wurden {expected_steps} Werte in"
+        f" values['sun_is_falling__dummy'], gefunden wurden"
+        f" {len(sun_dummy_vals)}."
+    )
+
+  return [
+      round(dummy * global_val, 6)
+      for dummy, global_val in zip(sun_dummy_vals, solar_global_W_pro_qm)
+  ]
+
+
+def get__weekday__dummy(
+    target: datetime | date | pd.Timestamp | str,
+    weekday: int | str = 0,
+) -> dict[int, float]:
+
+  print("get__weekday__dummy")
+  weekday_map = {
+      "monday": 0,
+      "mon": 0,
+      "montag": 0,
+      "mo": 0,
+      "tuesday": 1,
+      "tue": 1,
+      "dienstag": 1,
+      "di": 1,
+      "wednesday": 2,
+      "wed": 2,
+      "mittwoch": 2,
+      "mi": 2,
+      "thursday": 3,
+      "thu": 3,
+      "donnerstag": 3,
+      "do": 3,
+      "friday": 4,
+      "fri": 4,
+      "freitag": 4,
+      "fr": 4,
+      "saturday": 5,
+      "sat": 5,
+      "samstag": 5,
+      "sa": 5,
+      "sunday": 6,
+      "sun": 6,
+      "sonntag": 6,
+      "so": 6,
+  }
+
+  if isinstance(target, str):
+    match = re.search(r"\d{4}-\d{2}-\d{2}", target)
+    if match and not target.strip()[0].isdigit():
+      target = date.fromisoformat(match.group(0))
+    else:
+      target = datetime.fromisoformat(target)
+
+  if isinstance(weekday, str):
+    key = weekday.strip().lower()
+    if key not in weekday_map:
+      raise ValueError(f"Unbekannter Wochentag: '{weekday}'")
+    target_weekday = weekday_map[key]
+  else:
+    if weekday not in range(7):
+      raise ValueError(
+          f"weekday muss zwischen 0 (Montag) und 6 (Sonntag) liegen, erhalten:"
+          f" {weekday}"
+      )
+    target_weekday = weekday
+
+  val = (
+    1.0
+    if pd.to_datetime(
+        re.search(r"\d{4}[-_]\d{2}[-_]\d{2}", str(target)).group(0).replace("_", "-")
+    ).weekday()
+    == target_weekday
+    else 0.0
+)
+  return {step: val for step in range(1, 97)}
+
+
+def get__ttfexp2_price_eur_mwh2() -> dict[int, float]:
+  print("get__ttfexp2_price_eur_mwh2")
+  ticker = yf.Ticker("TTF=F")
+
+  # Neuesten Kursstand über Tages-/Intraday-Historie ziehen
+  hist = ticker.history(period="5d", interval="1d")
+  if hist is not None and not hist.empty and "Close" in hist.columns:
+    closes = hist["Close"].dropna()
+    if not closes.empty:
+      latest_price = float(closes.iloc[-1])
+      latest_price_sq = latest_price**2
+      latest_dt = pd.Timestamp(closes.index[-1])
+      print(
+          f"[TTF=F] Letzter Kursstand: {latest_price:.4f} EUR/MWh"
+          f" (Stand: {latest_dt}), quadriertes Feature: {latest_price_sq:.6f}"
+      )
+      return {step: latest_price_sq for step in range(1, 97)}
+
+  # Fallback auf fast_info, falls history leer ist
+  fast = getattr(ticker, "fast_info", None)
+  last_price = fast.get("lastPrice") if fast else None
+  if last_price is not None:
+    latest_price = float(last_price)
+    latest_price_sq = latest_price**2
+    print(
+        f"[TTF=F] Letzter Kursstand (fast_info): {latest_price:.4f} EUR/MWh,"
+        f" quadriertes Feature: {latest_price_sq:.6f}"
+    )
+    return {step: latest_price_sq for step in range(1, 97)}
+
+  raise RuntimeError(
+      "Konnte keinen aktuellen TTF=F-Preis über yfinance abrufen."
+  )
+
+################
+### DWD download and processing
+################
+
+def cut_and_aggregate_grib_data(
+    saved_files_paths: dict[str, list[Path]],
+    target_folder_name: str,
+    process_root: str | Path = "prod/process_data",
+    lat_bounds: tuple[float, float] = (47.2, 55.1),
+    lon_bounds: tuple[float, float] = (5.8, 15.1),
+    num_15min_steps: int = 96,
+) -> dict[str, pd.Series]:
+  """Schneidet pro nativem GRIB-Zeitpunkt auf die Box zu, bildet den räumlichen
+    Mittelwert, füllt per Forward-Fill auf 96 15-Minuten-Schritte auf, rechnet
+    alle Zeitstempel in CET ('Europe/Berlin') um, speichert unter
+    prod/process_data/<target_folder_name>/<var_name>.json und gibt das Dict zurück."""
+  print("cut_and_aggregate_grib_data")
+
+  lat_min, lat_max = sorted(lat_bounds)
+  lon_min, lon_max = sorted(lon_bounds)
+
+  out_dir = Path(process_root) / target_folder_name
+  out_dir.mkdir(parents=True, exist_ok=True)
+
+  processed_dict: dict[str, pd.Series] = {}
+
+  for var_name, file_paths in saved_files_paths.items():
+    native_records: list[tuple[pd.Timestamp, float]] = []
+
+    for path in file_paths:
+      p = Path(path)
+      if not p.exists():
+        continue
+
+      ds = xr.open_dataset(p, engine="cfgrib", backend_kwargs={"indexpath": ""})
+      try:
+        data_var = next(iter(ds.data_vars))
+        da = ds[data_var]
+
+        lat_name = "latitude" if "latitude" in da.coords else "lat"
+        lon_name = "longitude" if "longitude" in da.coords else "lon"
+
+        lat_vals = da[lat_name].values
+        lon_vals = da[lon_name].values
+
+        lat_slice = (
+            slice(lat_min, lat_max)
+            if lat_vals[0] <= lat_vals[-1]
+            else slice(lat_max, lat_min)
+        )
+        lon_slice = (
+            slice(lon_min, lon_max)
+            if lon_vals[0] <= lon_vals[-1]
+            else slice(lon_max, lon_min)
+        )
+
+        box_da = da.sel({lat_name: lat_slice, lon_name: lon_slice})
+        box_mean = float(box_da.mean(skipna=True).values)
+
+        if var_name in ("aswdir_s", "aswdifd_s"):
+          box_mean = max(0.0, box_mean)
+
+        valid_time = (
+            pd.Timestamp(da["valid_time"].values)
+            if "valid_time" in da.coords
+            else pd.Timestamp(da["time"].values)
+        )
+        if valid_time.tzinfo is None:
+          valid_time = valid_time.tz_localize("UTC")
+        else:
+          valid_time = valid_time.tz_convert("UTC")
+
+        native_records.append((valid_time, box_mean))
+      finally:
+        ds.close()
+
+    if native_records:
+      native_records.sort(key=lambda item: item[0])
+      native_series = pd.Series(
+          data=[val for _, val in native_records],
+          index=pd.DatetimeIndex([ts for ts, _ in native_records]),
+          name=var_name,
+      )
+      native_series = native_series[
+          ~native_series.index.duplicated(keep="first")
+      ].sort_index()
+
+      start_15m = native_series.index.min()
+      grid_15m = pd.date_range(
+          start=start_15m, periods=num_15min_steps, freq="15min"
+      )
+      union_index = native_series.index.union(grid_15m).sort_values()
+      filled_series = (
+          native_series.reindex(union_index)
+          .ffill()
+          .reindex(grid_15m)
+          .tz_convert("Europe/Berlin")
+      )
+      filled_series.name = var_name
+    else:
+      filled_series = pd.Series(
+          dtype=float,
+          index=pd.DatetimeIndex([], tz="Europe/Berlin"),
+          name=var_name,
+      )
+
+    processed_dict[var_name] = filled_series
+
+    var_file = out_dir / f"{var_name}.json"
+    serializable = {
+        ts.isoformat(): (None if pd.isna(val) else float(val))
+        for ts, val in filled_series.items()
+    }
+    var_file.write_text(json.dumps(serializable, indent=2), encoding="utf-8")
+
+  return processed_dict
+
+
+def get_dwd_forcast(
+    target_start: str | datetime,
+    slot_code: str,
+    out_root: str | Path = "prod/raw_data",
+    process_root: str | Path = "prod/process_data",
+) -> dict[str, pd.Series]:
+  print("get_dwd_forcast")
+
+  slot_key = str(slot_code).strip().upper()
+
+  # Pro Slot ("S1".."S8") (download_from_time, download_until_time) eintragen
+  slot_windows: dict[str, tuple[int, int]] = {
+      "S1": (71, 96),
+      "S2": (47, 71),
+      "S3": (23, 46),
+      "S4": (23, 46),
+      "S5": (23, 46),
+      "S6": (23, 46),
+      "S7": (23, 46),
+      "S8": (23, 46),
+  }
+
+  if slot_key not in slot_windows:
+    raise ValueError(
+        f"Unbekannter slot_code '{slot_code}'. Erwartet wird einer von"
+        f" {sorted(slot_windows)}."
+    )
+
+  download_from_time, download_until_time = slot_windows[slot_key]
+
+  raw_start = (
+      target_start.isoformat()
+      if isinstance(target_start, datetime)
+      else str(target_start)
+  )
+  safe_start = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_start).strip(" .")
+  safe_slot = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", slot_key).strip(" .")
+  target_folder_name = f"{safe_start}_{safe_slot}".strip(" .")
+
+  # download gribs
+  saved_files_paths = download_icon_eu_00_raw(
+      target_name=target_folder_name,
+      min_step=download_from_time,
+      max_step=download_until_time,
+      out_root=out_root,
+  )
+
+  # cut box, aggregate grib data, write in dict
+  forecast_dict = cut_and_aggregate_grib_data(
+      saved_files_paths=saved_files_paths,
+      target_folder_name=target_folder_name,
+      process_root=process_root,
+  )
+  # delete raw data for this target + slot before returning
+  raw_root = Path(out_root).resolve()
+  raw_target_dir = (raw_root / target_folder_name).resolve()
+  if raw_target_dir.exists() and raw_target_dir != raw_root and raw_root in raw_target_dir.parents:
+    shutil.rmtree(raw_target_dir)
+
+
+  return target_folder_name
+
+
+def _extract_step_timestamp(filename: str) -> str:
+  """Extrahiert den 3-stelligen Forecast-Step (z. B. '017') aus dem GRIB-Dateinamen."""
+  m = re.search(r"_(\d{3})_[A-Z0-9_]+\.grib2(?:\.bz2)?$", filename)
+  if m:
+    return m.group(1)
+  m_fallback = re.search(
+      r"(?<!\d)(\d{3})(?!\d)",
+      filename.removesuffix(".bz2").removesuffix(".grib2"),
+  )
+  if m_fallback:
+    return m_fallback.group(1)
+  raise ValueError(
+      f"Konnte keinen 3-stelligen Step-Timestamp aus '{filename}' extrahieren."
+  )
+
+
+def download_icon_eu_00_raw(
+    target_name: str,
+    min_step: int = 24,
+    max_step: int = 96,
+    out_root: str | Path = "prod/raw_data",
+) -> dict[str, list[Path]]:
+  """Lädt Steps min_step..max_step (024..096) für ICON-EU 00 UTC nach prod/raw_data/target_name/variable_name/timestamp."""
+  print("download_icon_eu_00_raw")
+
+  base_url = "https://opendata.dwd.de/weather/nwp/icon-eu/grib/00/"
+  variables = ("u_10m", "v_10m", "t_2m", "aswdir_s", "aswdifd_s")
+  saved_files: dict[str, list[Path]] = {}
+
+  for var_name in variables:
+    var_url = urljoin(base_url, f"{var_name}/")
+    resp = requests.get(var_url, timeout=30)
+    resp.raise_for_status()
+
+    remote_names = sorted(
+        set(re.findall(r'href="([^"]+\.grib2(?:\.bz2)?)"', resp.text))
+    )
+
+    parsed_items: list[tuple[str, str]] = []
+    for raw_name in remote_names:
+      step_ts = _extract_step_timestamp(Path(raw_name).name)
+      if min_step <= int(step_ts) <= max_step:
+        parsed_items.append((step_ts, raw_name))
+
+    total_steps = len(parsed_items)
+    print(
+        f"[ICON-EU 00] Starte Download für '{var_name}' ({total_steps} Dateien)..."
+    )
+
+    var_dir = Path(out_root) / target_name / var_name
+    var_dir.mkdir(parents=True, exist_ok=True)
+    var_saved: list[Path] = []
+
+    for idx, (step_ts, raw_name) in enumerate(parsed_items, start=1):
+      clean_name = Path(raw_name).name
+
+      ts_dir = var_dir / step_ts
+      ts_dir.mkdir(parents=True, exist_ok=True)
+
+      is_bz2 = clean_name.endswith(".bz2")
+      grib_filename = clean_name[:-4] if is_bz2 else clean_name
+      target_filename = f"{target_name}_{var_name}_{step_ts}_{grib_filename}"
+      out_path = ts_dir / target_filename
+
+      if not out_path.exists():
+        print(f"  [{var_name}] Lade Step {step_ts} ({idx}/{total_steps})...")
+        file_url = urljoin(var_url, raw_name)
+        r = requests.get(file_url, timeout=60)
+        r.raise_for_status()
+        content = bz2.decompress(r.content) if is_bz2 else r.content
+        out_path.write_bytes(content)
+
+      var_saved.append(out_path)
+
+    print(
+        f"[ICON-EU 00 | {min_step:03d}..{max_step:03d}] {var_name} fertig: "
+        f"{len(var_saved)}/{total_steps} Dateien in '{var_dir}'"
+    )
+    saved_files[var_name] = var_saved
+
+  return saved_files
+
+############
+# get__t2m_gradCelsius
+############
+def get__t2m_gradCelsius(
+    target_folder_name: str,
+    target: object = None,
+    slot_code: str | None = None,
+    process_root: str | Path = "prod/process_data",
+    expected_steps: int = 96,
+) -> list[float]:
+  """Lädt die 96 Temperaturwerte aus <process_root>/<target_folder_name>/t_2m.json
+    und gibt sie in °C als 96-elementige Liste zurück."""
+  print("get__t2m_gradCelsius")
+
+  json_path = Path(process_root) / target_folder_name / "t_2m.json"
+  if not json_path.exists():
+    raise FileNotFoundError(f"Verarbeitete JSON-Datei nicht gefunden: {json_path}")
+
+  data = json.loads(json_path.read_text(encoding="utf-8"))
+
+  if isinstance(data, dict):
+    raw_values = list(data.values())
+  elif isinstance(data, list):
+    raw_values = data
+  else:
+    raise ValueError(
+        f"Unerwartetes JSON-Format in '{json_path}': {type(data).__name__}"
+    )
+
+  if len(raw_values) != expected_steps:
+    raise ValueError(
+        f"Erwartet wurden {expected_steps} Werte in '{json_path}', "
+        f"gefunden wurden {len(raw_values)}."
+    )
+
+  return [
+      round(float(val) - 273.15, 6) if float(val) > 150.0 else round(float(val), 6)
+      for val in raw_values
+  ]
+
+############
+# get__wind_ges__m_pro_s
+############
+
+def _load_96_values_from_json(
+    json_path: Path,
+    expected_steps: int = 96,
+) -> list[float]:
+  """Lädt genau 96 numerische Werte aus der gespeicherten JSON-Datei."""
+  if not json_path.exists():
+    raise FileNotFoundError(f"Verarbeitete JSON-Datei nicht gefunden: {json_path}")
+
+  data = json.loads(json_path.read_text(encoding="utf-8"))
+
+  if isinstance(data, dict):
+    raw_values = list(data.values())
+  elif isinstance(data, list):
+    raw_values = data
+  else:
+    raise ValueError(
+        f"Unerwartetes JSON-Format in '{json_path}': {type(data).__name__}"
+    )
+
+  if len(raw_values) != expected_steps:
+    raise ValueError(
+        f"Erwartet wurden {expected_steps} Werte in '{json_path}', "
+        f"gefunden wurden {len(raw_values)}."
+    )
+
+  return [float(v) for v in raw_values]
+
+
+def get__wind_ges__m_pro_s(
+    target_folder_name: str,
+    target_start: str | datetime | None = None,
+    slot_code: str | None = None,
+    process_root: str | Path = "prod/process_data",
+    expected_steps: int = 96,
+) -> list[float]:
+  """Lädt die 96 Werte für u_10m und v_10m aus <process_root>/<target_folder_name>/
+    und berechnet für jeden Zeitschritt sqrt(u_10m^2 + v_10m^2) in m/s."""
+  print("get__wind_ges__m_pro_s")
+
+  folder_path = Path(process_root) / target_folder_name
+
+  u_values = _load_96_values_from_json(
+      json_path=folder_path / "u_10m.json",
+      expected_steps=expected_steps,
+  )
+  v_values = _load_96_values_from_json(
+      json_path=folder_path / "v_10m.json",
+      expected_steps=expected_steps,
+  )
+
+  return [
+      round(math.sqrt(u * u + v * v), 6)
+      for u, v in zip(u_values, v_values)
+  ]
+
+############
+# compute_and_save_payload
+############
+
+def _extract_step_value(raw_value: object, step: int) -> float:
+  """Liest den Wert für Zeitschritt `step` (1..96) aus Dict, Liste oder Skalar."""
+  if isinstance(raw_value, dict):
+    if step in raw_value:
+      return float(raw_value[step])
+    str_step = str(step)
+    if str_step in raw_value:
+      return float(raw_value[str_step])
+    raise KeyError(
+        f"Zeitschritt {step} fehlt im Feature-Dictionary (verfügbare Keys:"
+        f" {list(raw_value.keys())[:5]}...)."
+    )
+  if isinstance(raw_value, (list, tuple)):
+    if len(raw_value) != 96:
+      raise ValueError(
+          f"Erwartet wurden 96 Elemente in Feature-Liste, erhalten:"
+          f" {len(raw_value)}."
+      )
+    return float(raw_value[step - 1])
+  if isinstance(raw_value, (int, float)):
+    return float(raw_value)
+  raise TypeError(
+      f"Nicht unterstützter Feature-Typ für Schritt {step}:"
+      f" {type(raw_value).__name__}"
+  )
+
+
+def compute_and_save_payload(
+    payload: dict,
+    coeffs: dict[str, float],
+    values: dict,
+    save_path: str | Path,
+    expected_steps: int = 96,
+) -> dict:
+  """Berechnet für alle 96 Zeitschritte (1..96) die lineare Modellprognose,
+    schreibt sie als Liste in payload['values'] und speichert die Payload als JSON."""
+  print("compute_and_save_payload")
+
+  forecast_values: list[float] = []
+
+  for step in range(1, expected_steps + 1):
+    step_forecast = 0.0
+    for feature_name, coeff in coeffs.items():
+      if feature_name not in values:
+        raise KeyError(
+            f"Benötigtes Feature '{feature_name}' fehlt in 'values'."
+        )
+      feature_val = _extract_step_value(values[feature_name], step)
+      step_forecast += float(coeff) * feature_val
+    forecast_values.append(round(step_forecast, 6))
+
+  payload["values"] = forecast_values
+
+  target_file = Path(save_path)
+  target_file.parent.mkdir(parents=True, exist_ok=True)
+  target_file.write_text(
+      json.dumps(payload, indent=2),
+      encoding="utf-8",
+  )
+  print(f"Gespeichert nach: {target_file}")
+
+  return payload
+
+if __name__ == "__main__":
+  main()
