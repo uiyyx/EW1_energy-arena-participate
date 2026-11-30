@@ -61,17 +61,18 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    # TODO enable later and delete below
-    """"""
+    # TODO TESTING
+    """
     args = SimpleNamespace(
     target_start="2026-12-01T00:00:00+01:00",
     challenge_id="2",
-    save_payload=Path("payloads/payload_Target_2__2026-12-01_S1.json"),
+    save_payload=Path("payloads/payload_Target_2__2026-12-01_S6.json"),
     coeffs=Path("21_REG_final_models_coefficients.json"),
-    target="payload_Target_2__2026-12-01_S8"
-    )
+    target="payload_Target_2__2026-12-01_S6"
+    )"""
     
-    #args = parse_args()
+    
+    args = parse_args()
 
     print("\n### 02_compute_payload.py is triggered with the following information:")
 
@@ -239,6 +240,7 @@ def main() -> None:
         values["wind_ges__m_pro_s"] = get__wind_ges__m_pro_s(target_folder_name, args.target_start, slot_code)
 
         # load forcast
+        values["load_forecast_mw"] = get__load_forcasted__mw(target_folder_name, args.target_start, slot_code)
 
         # 't2m_gradCelsius'
         values["t2m_gradCelsius"] = get__t2m_gradCelsius(target_folder_name, args.target, slot_code)
@@ -664,7 +666,7 @@ def get__sun_is_rising__dummy___X__solar_global__W_pro_qm(
   """Lädt aswdifd_s.json und aswdir_s.json aus <process_root>/<target_folder_name>/,
     summiert sie pro Timestamp zu solar_global_W_pro_qm und multipliziert das Ergebnis
     mit values['sun_is_rising__dummy'] für alle 96 Zeitschritte."""
-  print("get__sun_is_rising__dummy___X___solar_global__W_pro_qm")
+  print("get__sun_is_rising__dummy___X__solar_global__W_pro_qm")
 
   folder_path = Path(process_root) / target_folder_name
 
@@ -748,7 +750,7 @@ def get__sun_is_falling__dummy___X__solar_global__W_pro_qm2(
   """Lädt aswdifd_s.json und aswdir_s.json aus <process_root>/<target_folder_name>/,
     summiert sie pro Timestamp zu solar_global_W_pro_qm und multipliziert das Ergebnis
     mit values['sun_is_falling__dummy'] für alle 96 Zeitschritte."""
-  print("get__sun_is_falling__dummy___X___solar_global__W_pro_qm2")
+  print("get__sun_is_falling__dummy___X__solar_global__W_pro_qm2")
 
   folder_path = Path(process_root) / target_folder_name
 
@@ -1080,6 +1082,128 @@ def get__price_exaa_d_W26toNOW__eur_pro_mwh(
       ) from exc
 
   return {step: float(s_exaa.iloc[step - 1]) for step in range(1, 97)}
+
+
+def get__load_forcasted__mw(
+    target_folder_name: str | Path,
+    target_start: str | pd.Timestamp,
+    slot_code: str = "",
+    fallback_series: pd.Series | None = None,
+) -> dict[int, float]:
+  print("get__load_forcasted__mw")
+
+  load_dotenv()
+  api_key = os.getenv("ENTSOE_API_KEY")
+  if not api_key:
+    raise RuntimeError("ENTSOE_API_KEY fehlt in der Umgebung / .env.")
+
+  cleaned_start = re.sub(
+      r"^(\d{4})_(\d{2})_(\d{2})",
+      r"\1-\2-\3",
+      str(target_start).strip(),
+  )
+  start_ts = pd.Timestamp(cleaned_start)
+
+  if start_ts.tzinfo is None:
+    start_ts = start_ts.tz_localize("Europe/Berlin")
+  else:
+    start_ts = start_ts.tz_convert("Europe/Berlin")
+
+  day_start_berlin = start_ts.normalize()
+  day_end_berlin = day_start_berlin + timedelta(days=1)
+
+  day_start_utc = day_start_berlin.tz_convert("UTC")
+  day_end_utc = day_end_berlin.tz_convert("UTC")
+
+  print(
+      f"[LOAD FORECAST] folder={target_folder_name} | slot={slot_code} | "
+      f"Target-Tag={day_start_berlin.date()} | "
+      f"Fenster (UTC)={day_start_utc} bis {day_end_utc} (exklusiv)"
+  )
+
+  idx_96_utc = pd.date_range(
+      day_start_utc,
+      day_end_utc,
+      freq="15min",
+      tz="UTC",
+      inclusive="left",
+  )
+
+  try:
+    raw = EntsoeRawClient(api_key=api_key)
+    xml_bytes = raw.query_load_forecast(
+        "DE_LU",
+        start=day_start_utc - timedelta(days=1),
+        end=day_end_utc + timedelta(days=1),
+    )
+    root = ET.fromstring(xml_bytes)
+    ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
+
+    rows_load: dict[pd.Timestamp, float] = {}
+    for period in root.findall(".//ns:Period", ns):
+      if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
+        continue
+      t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
+      if not t0_raw:
+        continue
+      t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
+      for pt in period.findall("ns:Point", ns):
+        pos_txt = pt.findtext("ns:position", namespaces=ns)
+        val_txt = pt.findtext("ns:quantity", namespaces=ns)
+        if val_txt is None:
+          val_txt = pt.findtext("ns:price.amount", namespaces=ns)
+        if pos_txt is None or val_txt is None:
+          continue
+        pos = int(pos_txt) - 1
+        rows_load[t0 + pos * timedelta(minutes=15)] = float(val_txt)
+
+    if not rows_load:
+      raise ValueError(
+          "Keine PT15M-Load-Forecast-Werte von ENTSO-E für"
+          f" {day_start_berlin.date()} erhalten."
+      )
+
+    s_load = pd.Series(rows_load, dtype="float64").sort_index()
+    s_load = (
+        s_load[~s_load.index.duplicated(keep="first")]
+        .reindex(idx_96_utc)
+        .ffill()
+        .bfill()
+    )
+
+    if s_load.isna().any() or len(s_load) != 96:
+      raise ValueError(
+          f"Unvollständige 96er-Lastserie für {day_start_berlin.date()} (Länge="
+          f"{len(s_load)}, NaNs={int(s_load.isna().sum())})."
+      )
+
+  except Exception as exc:
+    if fallback_series is not None and not fallback_series.empty:
+      print(
+          f"[LOAD FORECAST] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
+          " fallback_series."
+      )
+      fb = fallback_series.copy()
+      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
+      s_load = (
+          fb[~fb.index.duplicated(keep="first")]
+          .sort_index()
+          .reindex(idx_96_utc)
+          .ffill()
+          .bfill()
+      )
+      if s_load.isna().any() or len(s_load) != 96:
+        raise RuntimeError(
+            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
+            f" {day_start_berlin.date()}."
+        ) from exc
+    else:
+      raise RuntimeError(
+          f"ENTSO-E Load-Forecast-Abruf für {day_start_berlin.date()}"
+          f" fehlgeschlagen: {exc}"
+      ) from exc
+
+  return {step: float(s_load.iloc[step - 1]) for step in range(1, 97)}
 
 ################
 ### DWD download and processing
