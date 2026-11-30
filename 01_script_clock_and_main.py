@@ -36,7 +36,7 @@ def main(): # find first possible target, initiate clock, check for outstanding 
         print(f"Script is running. Current time: {now.isoformat()}")
         
         # check if it is time_to_compute_the_next_payload
-        if now.minute % 15 == 0: 
+        if now.second % 5==0:#now.minute % 15 == 0: 
             payloads_to_compute = is_it_time_to_compute_the_next_payload(now, upcoming_targets_and_times_for_payload_computation)
             show_submission_statuses(upcoming_targets_and_times_for_payload_computation)
 
@@ -45,15 +45,15 @@ def main(): # find first possible target, initiate clock, check for outstanding 
                 print("\n### START of PAYLOAD COMPUTATION ###")
                 for target, payload_related_data in payloads_to_compute.items():
                     
-                    """TODO enable later
+                    
                     subprocess_1 = compute_payload_for_target(payloads_path,challenge, now, target, payload_related_data)
-                    """
+                    
                     print("Computed") # TODO delete later, just for feedback while testing
                     #submit the payload to the Energy Arena
                     identifyer_payload = payloads_path / f"payload_{target.replace(':', '-').replace(' ', '_')}.json"
-                    """TODO enable later
+                    #"""TODO enable later
                     subprocess_2= submit_payload_to_energy_arena(identifyer_payload)
-                    """
+                    #"""
                     print("Submitted") # TODO delete later, just for feedback while testing
 
                     # update the submitted status for the computed payload
@@ -62,12 +62,16 @@ def main(): # find first possible target, initiate clock, check for outstanding 
                     upcoming_targets_and_times_for_payload_computation[identifyer_target][f"submitted_{identifyer_Submission}"] = True
                     show_submission_statuses(upcoming_targets_and_times_for_payload_computation)
 
+        # TODO delet and enable down agaib´n
+        time.sleep(1)
+        """ 
         # sleep until the next 5 minute time slot starts
         tz = timezone(timedelta(hours=1))
         now_sleep = datetime.now(tz)
         minutes_until_next = 5 - (now_sleep.minute % 5)
         next_5min = (now_sleep + timedelta(minutes=minutes_until_next)).replace(second=0, microsecond=100_000)
-        time.sleep(max(0.0, (next_5min - datetime.now(tz)).total_seconds()))         
+        time.sleep(max(0.0, (next_5min - datetime.now(tz)).total_seconds()))  
+        """       
 
 
 def derive_upcoming_targets_and_times_for_payload_computation(first_possible_target):
@@ -177,9 +181,12 @@ def is_it_time_to_compute_the_next_payload(now, upcoming_targets_and_times_for_p
     # initiate local variables
     decision = False # might be updated to True
 
+    # TODO delete
+    upcoming_targets_and_times_for_payload_computation["Target_1__2026-12-04"]["compute_S1_at"] = now - timedelta(minutes=30)
+
     """ data manipiulation TODO delete later
     #upcoming_targets_and_times_for_payload_computation["Target_2__2026-11-30"]["submitted_S2"] = True
-    #upcoming_targets_and_times_for_payload_computation["Target_2__2026-11-30"]["compute_S1_at"] = now - timedelta(minutes=30)
+    upcoming_targets_and_times_for_payload_computation["Target_2__2026-11-30"]["compute_S1_at"] = now - timedelta(minutes=30)
 
     upcoming_targets_and_times_for_payload_computation["Target_2__2026-11-30"]["compute_S2_at"] = now - timedelta(minutes=30)
     TODO delete later """
@@ -215,10 +222,11 @@ def is_it_time_to_compute_the_next_payload(now, upcoming_targets_and_times_for_p
 def compute_payload_for_target(payloads_path, challenge, now, target, payload_related_data):
     print(f"# Computing payload for {target} at {now.isoformat()} (scheduled at {payload_related_data['compute_at']})")
 
-    """ TODO delete later
+    """
+     TODO delete later
     iso_target = datetime(2026, 11, 29, 0, 0, tzinfo=timezone(timedelta(hours=1)))
     iso_target = iso_target.isoformat(timespec='seconds')
-    """
+    
     
     # iso time of the target for which the payload is computed
     iso_target = (payload_related_data['compute_at'] + timedelta(minutes=30)).isoformat(timespec='seconds')
@@ -238,6 +246,45 @@ def compute_payload_for_target(payloads_path, challenge, now, target, payload_re
     x = subprocess.run(cmd, check=True, text=True, capture_output=True) # test computation via the base model of the forked repository
     print(f"Payload for {target} computed and saved successfully.")
     return x #test computation via the base model of the forked repository
+    """
+
+        # iso time of the target for which the payload is computed
+    
+    # TODO delete and enable below
+    iso_target = "2026-12-04T00:00:00+01:00"
+    #iso_target = (payload_related_data["compute_at"] + timedelta(minutes=30)).isoformat(timespec="seconds")
+
+    # path to save the payload
+    payloads_path = (Path(payloads_path) / f"payload_{target.replace(':', '-').replace('+', 'plus').replace(' ', '_')}.json")
+    payloads_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # --- Fallback (auskommentiert): altes run_forecast_model.py ---
+    # cmd_fallback = [
+    #     sys.executable, "run_forecast_model.py",
+    #     "--target_start", iso_target,
+    #     "--challenge_id", str(challenge),
+    #     "--save_payload", str(payloads_path),
+    # ]
+    # x = subprocess.run(cmd_fallback, check=True, text=True, capture_output=True)
+
+    # --- Primär: neues Berechnungsskript 02_compute_payload.py ---
+    coeffs_file = (
+        Path(__file__).resolve().parent / "21_REG_final_models_coefficients.json"
+    )
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve().parent / "02_compute_payload.py"),
+        "--target_start", iso_target,
+        "--challenge_id", str(challenge),
+        "--save_payload", str(payloads_path),
+        "--coeffs", str(coeffs_file),
+        "--target", str(target)
+    ]
+
+    x = subprocess.run(cmd, check=True, text=True)
+    print(f"Payload for {target} computed and saved successfully.")
+    return x
+
 
 def submit_payload_to_energy_arena(payload):
     print("\n### Payload Submission ###")
@@ -250,7 +297,7 @@ def submit_payload_to_energy_arena(payload):
     cmd = [sys.executable, "submit_forecast_to_energy_arena.py",
            "--payload_path", str_payload_path]
 
-    x = subprocess.run(cmd, check=True, text=True, capture_output=True)
+    x = subprocess.run(cmd, check=True, text=True)
     print(f"Payload for {payload.name} submitted successfully")
     return x
 
