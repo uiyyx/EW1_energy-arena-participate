@@ -18,10 +18,47 @@ def main(): # find first possible target, initiate clock, check for outstanding 
     print(f"Challenge {challenge} selected.")
 
     # find first possible target
-    first_possible_target = find_first_possible_target()
+    first_possible_target = dt = datetime(
+    2026, 12, 4, 0, tzinfo=timezone(timedelta(hours=1)))
+    print(f"First possible target: {first_possible_target.isoformat()}"
+)  #find_first_possible_target() WAS USED IN OLDER VERSION
 
     # derive the times at which it is time to compute the next payload
     upcoming_targets_and_times_for_payload_computation = derive_upcoming_targets_and_times_for_payload_computation(first_possible_target)
+
+    # Manuell als bereits abgegeben markieren
+    upcoming_targets_and_times_for_payload_computation["Target_1__2026-12-04"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_1__2026-12-04"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_1__2026-12-04"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_1__2026-12-04"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_1__2026-12-04"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_1__2026-12-04"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_1__2026-12-04"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_1__2026-12-04"]["submitted_S8"] = True
+
+    upcoming_targets_and_times_for_payload_computation["Target_2__2026-12-05"]["submitted_S1"] = True   
+    upcoming_targets_and_times_for_payload_computation["Target_2__2026-12-05"]["submitted_S2"] = True   
+    upcoming_targets_and_times_for_payload_computation["Target_2__2026-12-05"]["submitted_S3"] = True   # artificial  
+    upcoming_targets_and_times_for_payload_computation["Target_2__2026-12-05"]["submitted_S4"] = True   # artificial  
+    upcoming_targets_and_times_for_payload_computation["Target_2__2026-12-05"]["submitted_S5"] = True   # artificial  
+    upcoming_targets_and_times_for_payload_computation["Target_2__2026-12-05"]["submitted_S6"] = True   # artificial  
+    upcoming_targets_and_times_for_payload_computation["Target_2__2026-12-05"]["submitted_S7"] = True   # artificial
+    upcoming_targets_and_times_for_payload_computation["Target_2__2026-12-05"]["submitted_S8"] = True   # artificial
+
+    upcoming_targets_and_times_for_payload_computation["Target_3__2026-12-06"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_3__2026-12-06"]["submitted_S2"] = True   # artificial
+    #upcoming_targets_and_times_for_payload_computation["Target_3__2026-12-06"]["submitted_S3"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_3__2026-12-06"]["submitted_S4"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_3__2026-12-06"]["submitted_S5"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_3__2026-12-06"]["submitted_S6"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_3__2026-12-06"]["submitted_S7"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_3__2026-12-06"]["submitted_S8"] = True
+
+    upcoming_targets_and_times_for_payload_computation["Target_3__2026-12-07"]["submitted_S1"] = True   # artificial
+
+    
+
+
     
     print("### upcoming_targets_and_times_for_payload_computation ###")
     for name, daten in upcoming_targets_and_times_for_payload_computation.items():
@@ -34,10 +71,10 @@ def main(): # find first possible target, initiate clock, check for outstanding 
     print("\n### START of CLOCK ###")
     while True:
         now = datetime.now(timezone(timedelta(hours=1)))
-        print(f"Script is running. Current time: {now.isoformat()}")
+        #print(f"Script is running. Current time: {now.isoformat()}")
         
         # check if it is time_to_compute_the_next_payload
-        if now.minute % 15 == 0: #now.second%5==0:
+        if now.minute % 5 == 0: #now.second%5==0:
             payloads_to_compute = is_it_time_to_compute_the_next_payload(now, upcoming_targets_and_times_for_payload_computation)
             show_submission_statuses(upcoming_targets_and_times_for_payload_computation)
 

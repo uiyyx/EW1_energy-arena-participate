@@ -12,11 +12,10 @@ from dotenv import load_dotenv
 from entsoe import EntsoeRawClient
 import yfinance as yf
 import bz2
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 import numpy as np
 import requests
 import xarray as xr
-from urllib.parse import urljoin
 import xarray as xr
 import cfgrib
 import shutil
@@ -64,12 +63,12 @@ def main() -> None:
     # TODO TESTING
     """
     args = SimpleNamespace(
-    target_start="2026-12-01T00:00:00+01:00",
+    target_start="2026-12-05T00:00:00+01:00",
     challenge_id="2",
-    save_payload=Path("payloads/payload_Target_2__2026-12-01_S6.json"),
+    save_payload=Path("payloads/payload_Target_2__2026-12-05_S1.json"),
     coeffs=Path("21_REG_final_models_coefficients.json"),
-    target="payload_Target_2__2026-12-01_S6"
-    )"""
+    target="payload_Target_2__2026-12-05_S1")
+    """
     
     
     args = parse_args()
@@ -1217,10 +1216,11 @@ def cut_and_aggregate_grib_data(
     lon_bounds: tuple[float, float] = (5.8, 15.1),
     num_15min_steps: int = 96,
 ) -> dict[str, pd.Series]:
-  """Schneidet pro nativem GRIB-Zeitpunkt auf die Box zu, bildet den räumlichen
-    Mittelwert, füllt per Forward-Fill auf 96 15-Minuten-Schritte auf, rechnet
-    alle Zeitstempel in CET ('Europe/Berlin') um, speichert unter
-    prod/process_data/<target_folder_name>/<var_name>.json und gibt das Dict zurück."""
+  """Aggregiert die Gitterpunkte innerhalb der Box und schreibt 15-Minuten-Reihen.
+
+  Für ICON-EU-Nativgitter werden die Zellzentren aus CLAT/CLON verwendet;
+  reguläre Lat/Lon-Felder bleiben ebenfalls unterstützt.
+  """
   print("cut_and_aggregate_grib_data")
 
   lat_min, lat_max = sorted(lat_bounds)
@@ -1230,8 +1230,67 @@ def cut_and_aggregate_grib_data(
   out_dir.mkdir(parents=True, exist_ok=True)
 
   processed_dict: dict[str, pd.Series] = {}
+  coordinate_paths = {
+      name: saved_files_paths.get(name, [])
+      for name in ("clat", "clon")
+  }
+  grid_lat: np.ndarray | None = None
+  grid_lon: np.ndarray | None = None
+
+  if any(coordinate_paths.values()):
+    if any(len(paths) != 1 for paths in coordinate_paths.values()):
+      raise ValueError(
+          "Für das ICON-EU-Nativgitter wird genau eine CLAT- und eine "
+          "CLON-Datei benötigt."
+      )
+
+    grid_coordinates: dict[str, np.ndarray] = {}
+    for name, paths in coordinate_paths.items():
+      coordinate_path = Path(paths[0])
+      if not coordinate_path.is_file():
+        raise FileNotFoundError(
+            f"ICON-EU-Koordinatendatei nicht gefunden: {coordinate_path}"
+        )
+      coordinate_ds = xr.open_dataset(
+          coordinate_path,
+          engine="cfgrib",
+          backend_kwargs={"indexpath": ""},
+      )
+      try:
+        coordinate_var = next(iter(coordinate_ds.data_vars))
+        grid_coordinates[name] = np.asarray(
+            coordinate_ds[coordinate_var].values,
+            dtype=float,
+        ).reshape(-1)
+      finally:
+        coordinate_ds.close()
+
+    grid_lat = grid_coordinates["clat"]
+    grid_lon = grid_coordinates["clon"]
+    if grid_lat.size != grid_lon.size:
+      raise ValueError(
+          f"ICON-EU CLAT/CLON haben unterschiedliche Punktzahlen: "
+          f"{grid_lat.size} und {grid_lon.size}."
+      )
+    grid_mask = (
+        np.isfinite(grid_lat)
+        & np.isfinite(grid_lon)
+        & (grid_lat >= lat_min)
+        & (grid_lat <= lat_max)
+        & (grid_lon >= lon_min)
+        & (grid_lon <= lon_max)
+    )
+    grid_indices = np.flatnonzero(grid_mask)
+    if grid_indices.size == 0:
+      raise ValueError(
+          "Keine ICON-EU-Gitterpunkte innerhalb der angegebenen "
+          f"Lat/Lon-Box gefunden: {lat_bounds}, {lon_bounds}."
+      )
 
   for var_name, file_paths in saved_files_paths.items():
+    if var_name in {"clat", "clon"}:
+      continue
+
     native_records: list[tuple[pd.Timestamp, float]] = []
 
     for path in file_paths:
@@ -1244,24 +1303,46 @@ def cut_and_aggregate_grib_data(
         data_var = next(iter(ds.data_vars))
         da = ds[data_var]
 
-        lat_name = "latitude" if "latitude" in da.coords else "lat"
-        lon_name = "longitude" if "longitude" in da.coords else "lon"
-
-        lat_vals = da[lat_name].values
-        lon_vals = da[lon_name].values
-
-        lat_slice = (
-            slice(lat_min, lat_max)
-            if lat_vals[0] <= lat_vals[-1]
-            else slice(lat_max, lat_min)
+        lat_name = next(
+            (name for name in ("latitude", "lat") if name in da.coords),
+            None,
         )
-        lon_slice = (
-            slice(lon_min, lon_max)
-            if lon_vals[0] <= lon_vals[-1]
-            else slice(lon_max, lon_min)
+        lon_name = next(
+            (name for name in ("longitude", "lon") if name in da.coords),
+            None,
         )
 
-        box_da = da.sel({lat_name: lat_slice, lon_name: lon_slice})
+        if lat_name is not None and lon_name is not None:
+          lat_vals = da[lat_name].values
+          lon_vals = da[lon_name].values
+
+          lat_slice = (
+              slice(lat_min, lat_max)
+              if lat_vals[0] <= lat_vals[-1]
+              else slice(lat_max, lat_min)
+          )
+          lon_slice = (
+              slice(lon_min, lon_max)
+              if lon_vals[0] <= lon_vals[-1]
+              else slice(lon_max, lon_min)
+          )
+          box_da = da.sel({lat_name: lat_slice, lon_name: lon_slice})
+        elif grid_lat is not None and grid_lon is not None:
+          point_dims = [
+              dim for dim, size in da.sizes.items() if size == grid_lat.size
+          ]
+          if len(point_dims) != 1:
+            raise ValueError(
+                f"Für {p} wurde keine eindeutige Gitterpunkt-Dimension mit "
+                f"{grid_lat.size} Zellen gefunden (Dimensionen: {dict(da.sizes)})."
+            )
+          box_da = da.isel({point_dims[0]: grid_indices})
+        else:
+          raise ValueError(
+              f"{p} enthält keine Lat/Lon-Koordinaten und es wurden keine "
+              "CLAT/CLON-Dateien für das ICON-EU-Nativgitter übergeben."
+          )
+
         box_mean = float(box_da.mean(skipna=True).values)
 
         if var_name in ("aswdir_s", "aswdifd_s"):
@@ -1388,6 +1469,10 @@ def get_dwd_forcast(
 
 def _extract_step_timestamp(filename: str) -> str:
   """Extrahiert den 3-stelligen Forecast-Step (z. B. '017') aus dem GRIB-Dateinamen."""
+  m = re.search(r"PT(\d{3})H\d{2}M\.grib2(?:\.bz2)?$", filename)
+  if m:
+    return m.group(1)
+
   m = re.search(r"_(\d{3})_[A-Z0-9_]+\.grib2(?:\.bz2)?$", filename)
   if m:
     return m.group(1)
@@ -1408,15 +1493,30 @@ def download_icon_eu_00_raw(
     max_step: int = 96,
     out_root: str | Path = "prod/raw_data",
 ) -> dict[str, list[Path]]:
-  """Lädt Steps min_step..max_step (024..096) für ICON-EU 00 UTC nach prod/raw_data/target_name/variable_name/timestamp."""
+  """Lädt Forecast-Steps und CLAT/CLON des heutigen ICON-EU-00-UTC-Laufs."""
   print("download_icon_eu_00_raw")
 
-  base_url = "https://opendata.dwd.de/weather/nwp/icon-eu/grib/00/"
-  variables = ("u_10m", "v_10m", "t_2m", "aswdir_s", "aswdifd_s")
+  base_url = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/"
+  run_name = f"{datetime.now().date().isoformat()}T00:00"
+  encoded_run_name = quote(run_name, safe="")
+  variables = {
+      "u_10m": "U_10M",
+      "v_10m": "V_10M",
+      "t_2m": "T_2M",
+      "aswdir_s": "ASWDIR_S",
+      "aswdifd_s": "ASWDIFD_S",
+      "clat": "CLAT",
+      "clon": "CLON",
+  }
   saved_files: dict[str, list[Path]] = {}
 
-  for var_name in variables:
-    var_url = urljoin(base_url, f"{var_name}/")
+  for var_name, dwd_var_name in variables.items():
+    field_min_step = 0 if var_name in {"clat", "clon"} else min_step
+    field_max_step = 0 if var_name in {"clat", "clon"} else max_step
+    var_url = urljoin(
+        base_url,
+        f"{dwd_var_name}/r/{encoded_run_name}/s/",
+    )
     resp = requests.get(var_url, timeout=30)
     resp.raise_for_status()
 
@@ -1427,7 +1527,7 @@ def download_icon_eu_00_raw(
     parsed_items: list[tuple[str, str]] = []
     for raw_name in remote_names:
       step_ts = _extract_step_timestamp(Path(raw_name).name)
-      if min_step <= int(step_ts) <= max_step:
+      if field_min_step <= int(step_ts) <= field_max_step:
         parsed_items.append((step_ts, raw_name))
 
     total_steps = len(parsed_items)
@@ -1461,7 +1561,8 @@ def download_icon_eu_00_raw(
       var_saved.append(out_path)
 
     print(
-        f"[ICON-EU 00 | {min_step:03d}..{max_step:03d}] {var_name} fertig: "
+        f"[ICON-EU 00 | {field_min_step:03d}..{field_max_step:03d}] "
+        f"{var_name} fertig: "
         f"{len(var_saved)}/{total_steps} Dateien in '{var_dir}'"
     )
     saved_files[var_name] = var_saved
