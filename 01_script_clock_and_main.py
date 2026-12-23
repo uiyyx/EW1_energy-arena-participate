@@ -219,7 +219,7 @@ def main(): # find first possible target, initiate clock, check for outstanding 
     upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S1"] = True
     upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S2"] = True
 
-    upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S1"] = True
 
     
 
