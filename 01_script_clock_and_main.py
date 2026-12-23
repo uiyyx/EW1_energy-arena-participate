@@ -200,8 +200,24 @@ def main(): # find first possible target, initiate clock, check for outstanding 
 
     upcoming_targets_and_times_for_payload_computation["Target_20__2026-12-23"]["submitted_S1"] = True
     upcoming_targets_and_times_for_payload_computation["Target_20__2026-12-23"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_20__2026-12-23"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_20__2026-12-23"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_20__2026-12-23"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_20__2026-12-23"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_20__2026-12-23"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_20__2026-12-23"]["submitted_S8"] = True
 
     upcoming_targets_and_times_for_payload_computation["Target_21__2026-12-24"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_21__2026-12-24"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_21__2026-12-24"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_21__2026-12-24"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_21__2026-12-24"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_21__2026-12-24"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_21__2026-12-24"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_21__2026-12-24"]["submitted_S8"] = True
+
+    upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S2"] = True
 
     
 
@@ -413,7 +429,14 @@ def is_it_time_to_compute_the_next_payload(now, upcoming_targets_and_times_for_p
             compute_at = target_related_submission_deadlines[f"compute_S{S}_at"]
             submitted = target_related_submission_deadlines[f"submitted_S{S}"]
 
-            if now >= compute_at and not submitted:
+            if not submitted and now > compute_at + timedelta(minutes=30):
+                target_related_submission_deadlines[f"submitted_S{S}"] = True
+                print(
+                    f"[SKIP] Deadline für {target} S{S} überschritten "
+                    f"({(compute_at + timedelta(minutes=30)).isoformat()}) -> "
+                    f"setze submitted_S{S} = True ohne Berechnung."
+                )
+            elif now >= compute_at and not submitted:
                 payloads_to_compute[f"{target} S{S}"] = {
                     "compute_at": compute_at,
                     "submitted": submitted

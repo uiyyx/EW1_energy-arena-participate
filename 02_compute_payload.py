@@ -274,6 +274,191 @@ def get__const():
   return 1
 
 
+def _extract_pt15m_prices_from_xml(
+    xml_bytes: bytes,
+    seq: str,
+) -> dict[pd.Timestamp, float]:
+  """Extrahiert PT15M-Preise für die angegebene classificationSequence (seq)."""
+  root = ET.fromstring(xml_bytes)
+  ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
+
+  rows: dict[pd.Timestamp, float] = {}
+  for ts in root.findall(".//ns:TimeSeries", ns):
+    ts_seq = (
+        ts.findtext(
+            ".//ns:classificationSequence_AttributeInstanceComponent.position",
+            namespaces=ns,
+        )
+        or "1"
+    )
+    if ts_seq != seq:
+      continue
+    curve_type = (ts.findtext("ns:curveType", namespaces=ns) or "").strip()
+    for period in ts.findall(".//ns:Period", ns):
+      if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
+        continue
+      t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
+      if not t0_raw:
+        continue
+      t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
+      period_rows: dict[pd.Timestamp, float] = {}
+      for pt in period.findall("ns:Point", ns):
+        pos_txt = pt.findtext("ns:position", namespaces=ns)
+        val_txt = pt.findtext("ns:price.amount", namespaces=ns)
+        if pos_txt is None or val_txt is None:
+          continue
+        pos = int(pos_txt) - 1
+        ts_pt = t0 + pos * timedelta(minutes=15)
+        if ts_pt not in period_rows:
+          period_rows[ts_pt] = float(val_txt)
+
+      if not period_rows:
+        continue
+
+      # Bei ENTSO-E curveType=A03 dürfen aufeinanderfolgende identische Preise
+      # ausgelassen sein -> nur innerhalb des expliziten Period-Intervalls ffill.
+      if curve_type == "A03":
+        t_end_raw = period.findtext("ns:timeInterval/ns:end", namespaces=ns)
+        if t_end_raw:
+          t_end = pd.Timestamp(t_end_raw).tz_convert("UTC")
+          period_idx = pd.date_range(
+              t0, t_end, freq="15min", tz="UTC", inclusive="left"
+          )
+          s_period = (
+              pd.Series(period_rows, dtype="float64")
+              .sort_index()
+              .reindex(period_idx)
+              .ffill()
+          )
+          for ts_pt, val in s_period.items():
+            if pd.notna(val) and ts_pt not in rows:
+              rows[ts_pt] = float(val)
+          continue
+
+      for ts_pt, val in period_rows.items():
+        if ts_pt not in rows:
+          rows[ts_pt] = val
+
+  return rows
+
+
+def _slice_complete_96_series(
+    rows: dict[pd.Timestamp, float],
+    idx_utc: pd.DatetimeIndex,
+) -> tuple[pd.Series, bool]:
+  """Schneidet rows auf idx_utc zu und prüft auf exakt 96 gültige Werte."""
+  if not rows:
+    return pd.Series(index=idx_utc, dtype="float64"), False
+  s_all = pd.Series(rows, dtype="float64").sort_index()
+  s_all = s_all[~s_all.index.duplicated(keep="first")]
+  s_day = s_all.reindex(idx_utc)
+  is_complete = len(s_day) == 96 and not s_day.isna().any()
+  return s_day, is_complete
+
+
+def _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
+    *,
+    api_key: str,
+    seq: str,
+    label: str,
+    market_name: str,
+    target_label: str,
+    prev_label: str,
+    target_start_utc: pd.Timestamp,
+    target_end_utc: pd.Timestamp,
+    prev_start_utc: pd.Timestamp,
+    prev_end_utc: pd.Timestamp,
+    fallback_series: pd.Series | None = None,
+) -> dict[int, float]:
+  """Lädt 96 PT15M-Werte für das Ziel-Zeitfenster; bei != 96 Zeitstempeln wird der Vortag genutzt."""
+  idx_96_utc = pd.date_range(
+      target_start_utc,
+      target_end_utc,
+      freq="15min",
+      tz="UTC",
+      inclusive="left",
+  )
+  prev_idx_96_utc = pd.date_range(
+      prev_start_utc,
+      prev_end_utc,
+      freq="15min",
+      tz="UTC",
+      inclusive="left",
+  )
+
+  try:
+    raw = EntsoeRawClient(api_key=api_key)
+    xml_bytes = raw.query_day_ahead_prices(
+        "DE_LU",
+        start=target_start_utc - timedelta(days=1),
+        end=target_end_utc + timedelta(days=1),
+    )
+    rows = _extract_pt15m_prices_from_xml(xml_bytes, seq=seq)
+    s_prices, target_ok = _slice_complete_96_series(rows, idx_96_utc)
+
+    if not target_ok:
+      print(
+          f"[{label}] WARNUNG: Unvollständige 96er-Serie für {target_label} "
+          f"(Länge={len(s_prices)}, NaNs={int(s_prices.isna().sum())}) -> "
+          f"versuche Vortag {prev_label}."
+      )
+      s_prev, prev_ok = _slice_complete_96_series(rows, prev_idx_96_utc)
+      if not prev_ok:
+        prev_xml_bytes = raw.query_day_ahead_prices(
+            "DE_LU",
+            start=prev_start_utc - timedelta(days=1),
+            end=prev_end_utc + timedelta(days=1),
+        )
+        prev_rows = _extract_pt15m_prices_from_xml(prev_xml_bytes, seq=seq)
+        s_prev, prev_ok = _slice_complete_96_series(prev_rows, prev_idx_96_utc)
+
+      if not prev_ok:
+        if not rows:
+          raise ValueError(
+              f"Keine PT15M-{market_name}-Werte (seq={seq}) von ENTSO-E für "
+              f"{target_label} oder Vortag {prev_label} erhalten."
+          )
+        raise ValueError(
+            f"Unvollständige 96er-Serie für {target_label} "
+            f"(Länge={len(s_prices)}, NaNs={int(s_prices.isna().sum())}) "
+            f"und auch für Vortag {prev_label} "
+            f"(Länge={len(s_prev)}, NaNs={int(s_prev.isna().sum())})."
+        )
+
+      print(
+          f"[{label}] Fallback aktiv: nutze 96 {market_name}-Werte vom Vortag "
+          f"{prev_label} statt {target_label}."
+      )
+      s_prices = s_prev
+
+  except Exception as exc:
+    if fallback_series is not None and not fallback_series.empty:
+      print(
+          f"[{label}] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
+          " fallback_series."
+      )
+      fb = fallback_series.copy()
+      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
+      s_prices = (
+          fb[~fb.index.duplicated(keep="first")]
+          .sort_index()
+          .reindex(idx_96_utc)
+          .ffill()
+          .bfill()
+      )
+      if s_prices.isna().any() or len(s_prices) != 96:
+        raise RuntimeError(
+            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
+            f" {target_label}."
+        ) from exc
+    else:
+      raise RuntimeError(
+          f"ENTSO-E {label} Abruf für {target_label} fehlgeschlagen: {exc}"
+      ) from exc
+
+  return {step: float(s_prices.iloc[step - 1]) for step in range(1, 97)}
+
+
 def get__price_sdac_d_7__eur_pro_mwh(
     target_start: str | pd.Timestamp,
     fallback_series: pd.Series | None = None,
@@ -297,6 +482,8 @@ def get__price_sdac_d_7__eur_pro_mwh(
 
   d7_start_utc = (start_ts - timedelta(days=7)).tz_convert("UTC")
   d7_end_utc = d7_start_utc + timedelta(days=1)
+  prev_start_utc = d7_start_utc - timedelta(days=1)
+  prev_end_utc = d7_start_utc
 
   print(
       f"[SDAC D-7] target_start={start_ts} | "
@@ -304,93 +491,19 @@ def get__price_sdac_d_7__eur_pro_mwh(
       f"Fenster={d7_start_utc} bis {d7_end_utc} (exklusiv)"
   )
 
-  idx_96_utc = pd.date_range(
-      d7_start_utc, d7_end_utc, freq="15min", tz="UTC", inclusive="left"
+  return _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
+      api_key=api_key,
+      seq="1",
+      label="SDAC D-7",
+      market_name="SDAC",
+      target_label=str(d7_start_utc.date()),
+      prev_label=str(prev_start_utc.date()),
+      target_start_utc=d7_start_utc,
+      target_end_utc=d7_end_utc,
+      prev_start_utc=prev_start_utc,
+      prev_end_utc=prev_end_utc,
+      fallback_series=fallback_series,
   )
-
-  try:
-    raw = EntsoeRawClient(api_key=api_key)
-    xml_bytes = raw.query_day_ahead_prices(
-        "DE_LU",
-        start=d7_start_utc - timedelta(days=1),
-        end=d7_end_utc + timedelta(days=1),
-    )
-    root = ET.fromstring(xml_bytes)
-    ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
-
-    rows_sdac: dict[pd.Timestamp, float] = {}
-    for ts in root.findall(".//ns:TimeSeries", ns):
-      seq = (
-          ts.findtext(
-              ".//ns:classificationSequence_AttributeInstanceComponent.position",
-              namespaces=ns,
-          )
-          or "1"
-      )
-      if seq != "1":
-        continue
-      for period in ts.findall(".//ns:Period", ns):
-        if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
-          continue
-        t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
-        if not t0_raw:
-          continue
-        t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
-        for pt in period.findall("ns:Point", ns):
-          pos_txt = pt.findtext("ns:position", namespaces=ns)
-          val_txt = pt.findtext("ns:price.amount", namespaces=ns)
-          if pos_txt is None or val_txt is None:
-            continue
-          pos = int(pos_txt) - 1
-          rows_sdac[t0 + pos * timedelta(minutes=15)] = float(val_txt)
-
-    if not rows_sdac:
-      raise ValueError(
-          f"Keine PT15M-SDAC-Werte (seq=1) von ENTSO-E für {d7_start_utc.date()}"
-          " erhalten."
-      )
-
-    s_sdac = pd.Series(rows_sdac, dtype="float64").sort_index()
-    s_sdac = (
-        s_sdac[~s_sdac.index.duplicated(keep="first")]
-        .reindex(idx_96_utc)
-        .ffill()
-        .bfill()
-    )
-
-    if s_sdac.isna().any() or len(s_sdac) != 96:
-      raise ValueError(
-          f"Unvollständige 96er-Serie für {d7_start_utc.date()} (Länge="
-          f"{len(s_sdac)}, NaNs={int(s_sdac.isna().sum())})."
-      )
-
-  except Exception as exc:
-    if fallback_series is not None and not fallback_series.empty:
-      print(
-          f"[SDAC D-7] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
-          " fallback_series."
-      )
-      fb = fallback_series.copy()
-      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
-      s_sdac = (
-          fb[~fb.index.duplicated(keep="first")]
-          .sort_index()
-          .reindex(idx_96_utc)
-          .ffill()
-          .bfill()
-      )
-      if s_sdac.isna().any() or len(s_sdac) != 96:
-        raise RuntimeError(
-            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
-            f" {d7_start_utc.date()}."
-        ) from exc
-    else:
-      raise RuntimeError(
-          f"ENTSO-E SDAC D-7 Abruf für {d7_start_utc.date()} fehlgeschlagen:"
-          f" {exc}"
-      ) from exc
-
-  return {step: float(s_sdac.iloc[step - 1]) for step in range(1, 97)}
 
 
 def get__price_sdac_d_2__eur_pro_mwh(
@@ -416,6 +529,8 @@ def get__price_sdac_d_2__eur_pro_mwh(
 
   d2_start_utc = (start_ts - timedelta(days=2)).tz_convert("UTC")
   d2_end_utc = d2_start_utc + timedelta(days=1)
+  prev_start_utc = d2_start_utc - timedelta(days=1)
+  prev_end_utc = d2_start_utc
 
   print(
       f"[SDAC D-2] target_start={start_ts} | "
@@ -423,93 +538,19 @@ def get__price_sdac_d_2__eur_pro_mwh(
       f"Fenster={d2_start_utc} bis {d2_end_utc} (exklusiv)"
   )
 
-  idx_96_utc = pd.date_range(
-      d2_start_utc, d2_end_utc, freq="15min", tz="UTC", inclusive="left"
+  return _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
+      api_key=api_key,
+      seq="1",
+      label="SDAC D-2",
+      market_name="SDAC",
+      target_label=str(d2_start_utc.date()),
+      prev_label=str(prev_start_utc.date()),
+      target_start_utc=d2_start_utc,
+      target_end_utc=d2_end_utc,
+      prev_start_utc=prev_start_utc,
+      prev_end_utc=prev_end_utc,
+      fallback_series=fallback_series,
   )
-
-  try:
-    raw = EntsoeRawClient(api_key=api_key)
-    xml_bytes = raw.query_day_ahead_prices(
-        "DE_LU",
-        start=d2_start_utc - timedelta(days=1),
-        end=d2_end_utc + timedelta(days=1),
-    )
-    root = ET.fromstring(xml_bytes)
-    ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
-
-    rows_sdac: dict[pd.Timestamp, float] = {}
-    for ts in root.findall(".//ns:TimeSeries", ns):
-      seq = (
-          ts.findtext(
-              ".//ns:classificationSequence_AttributeInstanceComponent.position",
-              namespaces=ns,
-          )
-          or "1"
-      )
-      if seq != "1":
-        continue
-      for period in ts.findall(".//ns:Period", ns):
-        if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
-          continue
-        t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
-        if not t0_raw:
-          continue
-        t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
-        for pt in period.findall("ns:Point", ns):
-          pos_txt = pt.findtext("ns:position", namespaces=ns)
-          val_txt = pt.findtext("ns:price.amount", namespaces=ns)
-          if pos_txt is None or val_txt is None:
-            continue
-          pos = int(pos_txt) - 1
-          rows_sdac[t0 + pos * timedelta(minutes=15)] = float(val_txt)
-
-    if not rows_sdac:
-      raise ValueError(
-          f"Keine PT15M-SDAC-Werte (seq=1) von ENTSO-E für {d2_start_utc.date()}"
-          " erhalten."
-      )
-
-    s_sdac = pd.Series(rows_sdac, dtype="float64").sort_index()
-    s_sdac = (
-        s_sdac[~s_sdac.index.duplicated(keep="first")]
-        .reindex(idx_96_utc)
-        .ffill()
-        .bfill()
-    )
-
-    if s_sdac.isna().any() or len(s_sdac) != 96:
-      raise ValueError(
-          f"Unvollständige 96er-Serie für {d2_start_utc.date()} (Länge="
-          f"{len(s_sdac)}, NaNs={int(s_sdac.isna().sum())})."
-      )
-
-  except Exception as exc:
-    if fallback_series is not None and not fallback_series.empty:
-      print(
-          f"[SDAC D-2] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
-          " fallback_series."
-      )
-      fb = fallback_series.copy()
-      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
-      s_sdac = (
-          fb[~fb.index.duplicated(keep="first")]
-          .sort_index()
-          .reindex(idx_96_utc)
-          .ffill()
-          .bfill()
-      )
-      if s_sdac.isna().any() or len(s_sdac) != 96:
-        raise RuntimeError(
-            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
-            f" {d2_start_utc.date()}."
-        ) from exc
-    else:
-      raise RuntimeError(
-          f"ENTSO-E SDAC D-2 Abruf für {d2_start_utc.date()} fehlgeschlagen:"
-          f" {exc}"
-      ) from exc
-
-  return {step: float(s_sdac.iloc[step - 1]) for step in range(1, 97)}
 
 
 def get__price_sdac_d_1__eur_pro_mwh(
@@ -535,6 +576,8 @@ def get__price_sdac_d_1__eur_pro_mwh(
 
   d1_start_utc = (start_ts - timedelta(days=1)).tz_convert("UTC")
   d1_end_utc = d1_start_utc + timedelta(days=1)
+  prev_start_utc = d1_start_utc - timedelta(days=1)
+  prev_end_utc = d1_start_utc
 
   print(
       f"[SDAC D-1] target_start={start_ts} | "
@@ -542,93 +585,19 @@ def get__price_sdac_d_1__eur_pro_mwh(
       f"Fenster={d1_start_utc} bis {d1_end_utc} (exklusiv)"
   )
 
-  idx_96_utc = pd.date_range(
-      d1_start_utc, d1_end_utc, freq="15min", tz="UTC", inclusive="left"
+  return _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
+      api_key=api_key,
+      seq="1",
+      label="SDAC D-1",
+      market_name="SDAC",
+      target_label=str(d1_start_utc.date()),
+      prev_label=str(prev_start_utc.date()),
+      target_start_utc=d1_start_utc,
+      target_end_utc=d1_end_utc,
+      prev_start_utc=prev_start_utc,
+      prev_end_utc=prev_end_utc,
+      fallback_series=fallback_series,
   )
-
-  try:
-    raw = EntsoeRawClient(api_key=api_key)
-    xml_bytes = raw.query_day_ahead_prices(
-        "DE_LU",
-        start=d1_start_utc - timedelta(days=1),
-        end=d1_end_utc + timedelta(days=1),
-    )
-    root = ET.fromstring(xml_bytes)
-    ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
-
-    rows_sdac: dict[pd.Timestamp, float] = {}
-    for ts in root.findall(".//ns:TimeSeries", ns):
-      seq = (
-          ts.findtext(
-              ".//ns:classificationSequence_AttributeInstanceComponent.position",
-              namespaces=ns,
-          )
-          or "1"
-      )
-      if seq != "1":
-        continue
-      for period in ts.findall(".//ns:Period", ns):
-        if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
-          continue
-        t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
-        if not t0_raw:
-          continue
-        t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
-        for pt in period.findall("ns:Point", ns):
-          pos_txt = pt.findtext("ns:position", namespaces=ns)
-          val_txt = pt.findtext("ns:price.amount", namespaces=ns)
-          if pos_txt is None or val_txt is None:
-            continue
-          pos = int(pos_txt) - 1
-          rows_sdac[t0 + pos * timedelta(minutes=15)] = float(val_txt)
-
-    if not rows_sdac:
-      raise ValueError(
-          f"Keine PT15M-SDAC-Werte (seq=1) von ENTSO-E für {d1_start_utc.date()}"
-          " erhalten."
-      )
-
-    s_sdac = pd.Series(rows_sdac, dtype="float64").sort_index()
-    s_sdac = (
-        s_sdac[~s_sdac.index.duplicated(keep="first")]
-        .reindex(idx_96_utc)
-        .ffill()
-        .bfill()
-    )
-
-    if s_sdac.isna().any() or len(s_sdac) != 96:
-      raise ValueError(
-          f"Unvollständige 96er-Serie für {d1_start_utc.date()} (Länge="
-          f"{len(s_sdac)}, NaNs={int(s_sdac.isna().sum())})."
-      )
-
-  except Exception as exc:
-    if fallback_series is not None and not fallback_series.empty:
-      print(
-          f"[SDAC D-1] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
-          " fallback_series."
-      )
-      fb = fallback_series.copy()
-      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
-      s_sdac = (
-          fb[~fb.index.duplicated(keep="first")]
-          .sort_index()
-          .reindex(idx_96_utc)
-          .ffill()
-          .bfill()
-      )
-      if s_sdac.isna().any() or len(s_sdac) != 96:
-        raise RuntimeError(
-            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
-            f" {d1_start_utc.date()}."
-        ) from exc
-    else:
-      raise RuntimeError(
-          f"ENTSO-E SDAC D-1 Abruf für {d1_start_utc.date()} fehlgeschlagen:"
-          f" {exc}"
-      ) from exc
-
-  return {step: float(s_sdac.iloc[step - 1]) for step in range(1, 97)}
 
 
 def get__time_since_midnight__minutes() -> dict[int, int]:
@@ -983,6 +952,9 @@ def get__price_exaa_d_W26toNOW__eur_pro_mwh(
 
   day_start_utc = day_start_berlin.tz_convert("UTC")
   day_end_utc = day_end_berlin.tz_convert("UTC")
+  prev_day_start_berlin = day_start_berlin - timedelta(days=1)
+  prev_start_utc = prev_day_start_berlin.tz_convert("UTC")
+  prev_end_utc = day_start_utc
 
   print(
       f"[EXAA W26toNOW] target_start={start_ts} | "
@@ -990,97 +962,19 @@ def get__price_exaa_d_W26toNOW__eur_pro_mwh(
       f"Fenster (UTC)={day_start_utc} bis {day_end_utc} (exklusiv)"
   )
 
-  idx_96_utc = pd.date_range(
-      day_start_utc,
-      day_end_utc,
-      freq="15min",
-      tz="UTC",
-      inclusive="left",
+  return _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
+      api_key=api_key,
+      seq="2",
+      label="EXAA W26toNOW",
+      market_name="EXAA",
+      target_label=str(day_start_berlin.date()),
+      prev_label=str(prev_day_start_berlin.date()),
+      target_start_utc=day_start_utc,
+      target_end_utc=day_end_utc,
+      prev_start_utc=prev_start_utc,
+      prev_end_utc=prev_end_utc,
+      fallback_series=fallback_series,
   )
-
-  try:
-    raw = EntsoeRawClient(api_key=api_key)
-    xml_bytes = raw.query_day_ahead_prices(
-        "DE_LU",
-        start=day_start_utc - timedelta(days=1),
-        end=day_end_utc + timedelta(days=1),
-    )
-    root = ET.fromstring(xml_bytes)
-    ns = {"ns": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
-
-    rows_exaa: dict[pd.Timestamp, float] = {}
-    for ts in root.findall(".//ns:TimeSeries", ns):
-      seq = (
-          ts.findtext(
-              ".//ns:classificationSequence_AttributeInstanceComponent.position",
-              namespaces=ns,
-          )
-          or "1"
-      )
-      if seq != "2":
-        continue
-      for period in ts.findall(".//ns:Period", ns):
-        if period.findtext("ns:resolution", namespaces=ns) != "PT15M":
-          continue
-        t0_raw = period.findtext("ns:timeInterval/ns:start", namespaces=ns)
-        if not t0_raw:
-          continue
-        t0 = pd.Timestamp(t0_raw).tz_convert("UTC")
-        for pt in period.findall("ns:Point", ns):
-          pos_txt = pt.findtext("ns:position", namespaces=ns)
-          val_txt = pt.findtext("ns:price.amount", namespaces=ns)
-          if pos_txt is None or val_txt is None:
-            continue
-          pos = int(pos_txt) - 1
-          rows_exaa[t0 + pos * timedelta(minutes=15)] = float(val_txt)
-
-    if not rows_exaa:
-      raise ValueError(
-          "Keine PT15M-EXAA-Werte (seq=2) von ENTSO-E für"
-          f" {day_start_berlin.date()} erhalten."
-      )
-
-    s_exaa = pd.Series(rows_exaa, dtype="float64").sort_index()
-    s_exaa = (
-        s_exaa[~s_exaa.index.duplicated(keep="first")]
-        .reindex(idx_96_utc)
-        .ffill()
-        .bfill()
-    )
-
-    if s_exaa.isna().any() or len(s_exaa) != 96:
-      raise ValueError(
-          f"Unvollständige 96er-Serie für {day_start_berlin.date()} (Länge="
-          f"{len(s_exaa)}, NaNs={int(s_exaa.isna().sum())})."
-      )
-
-  except Exception as exc:
-    if fallback_series is not None and not fallback_series.empty:
-      print(
-          f"[EXAA W26toNOW] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
-          " fallback_series."
-      )
-      fb = fallback_series.copy()
-      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
-      s_exaa = (
-          fb[~fb.index.duplicated(keep="first")]
-          .sort_index()
-          .reindex(idx_96_utc)
-          .ffill()
-          .bfill()
-      )
-      if s_exaa.isna().any() or len(s_exaa) != 96:
-        raise RuntimeError(
-            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
-            f" {day_start_berlin.date()}."
-        ) from exc
-    else:
-      raise RuntimeError(
-          f"ENTSO-E EXAA Abruf für {day_start_berlin.date()} fehlgeschlagen:"
-          f" {exc}"
-      ) from exc
-
-  return {step: float(s_exaa.iloc[step - 1]) for step in range(1, 97)}
 
 
 def get__load_forcasted__mw(
