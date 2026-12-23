@@ -1,0 +1,57 @@
+DE-LU DAY-AHEAD PRICE FORECAST
+GitHub: https://github.com/uiyyx/EW1_energy-arena-participate.git
+
+OLS model for 96 quarter-hour DE-LU prices per delivery day (EUR/MWh). Trained on DE-LU data from winter 2025/26 and late 2026.
+
+SUBMISSIONS (SLOTS)
+Each delivery day D gets 8 full forecasts, one per slot (all times CET):
+  Slot 1:     3 days before, 11:30
+  Slot 2:     2 days before, 11:30
+  Slots 3-8:  1 day before, hourly 06:30-11:30
+Early slots use less data. Slot 8 uses the newest prices, likely more accurate.
+
+MODEL 1 (SLOTS 1-7)
+Weight     Input
+88.431     Constant (intercept)
+0.1905     Price 7 days ago
+0.01244    Time of day (minutes)
+35.93      Rising sun
+44.07      Falling sun
+-0.2019    Rising sun x global solar (W/m2)
+-0.1662    Falling sun x global solar
+-18.41     Wind speed 10 m (m/s)
+27.18      Monday
+27.27      Tuesday
+25.61      Wednesday
+17.05      Thursday
+14.80      Friday
+6.37       Saturday (Sunday baseline)
+-1.647     Air temperature 2 m (C)
+0.01505    Squared TTF gas price
+
+MODEL 2 (SLOT 8)
+Model 1 inputs without weekday indicators, plus:
+Weight     Input
+3.3933     Constant (intercept)
+0.03386    Price 1 day ago
+-0.000340  Price 2 days ago
+0.02898    Price 7 days ago
+0.7860     Same-day EXAA price (main)
+0.0002628  Forecasted grid load (MW)
+0.001096   Time of day
+3.040      Rising sun
+4.093      Falling sun
+-0.03423   Rising sun x solar
+-0.02067   Falling sun x solar
+-2.723     Wind speed
+-0.2478    Air temperature
+0.003459   Squared gas price
+
+WEATHER AND SOLAR DATA
+Live weather comes from the DWD ICON-EU forecast (00 UTC run): wind, temperature and solar radiation, averaged over Germany (47.2-55.1 N, 5.8-15.1 E). ERA5 historical solar data is split in three parts: global, direct, and diffuse (global minus direct). Live data builds global from direct plus diffuse.
+
+DATA SOURCES
+ENTSO-E: DE-LU prices (SDAC and EXAA) and load forecasts
+DWD ICON-EU: live weather forecast
+ERA5: historical weather
+Yahoo Finance: TTF natural gas futures
