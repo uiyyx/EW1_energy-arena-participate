@@ -218,8 +218,66 @@ def main(): # find first possible target, initiate clock, check for outstanding 
 
     upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S1"] = True
     upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_22__2026-12-25"]["submitted_S8"] = True
 
     upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_23__2026-12-26"]["submitted_S8"] = True
+
+    # Due time (compute_at + 30 min) already over as of 2026-12-30 09:06
+    upcoming_targets_and_times_for_payload_computation["Target_24__2026-12-27"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_24__2026-12-27"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_24__2026-12-27"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_24__2026-12-27"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_24__2026-12-27"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_24__2026-12-27"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_24__2026-12-27"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_24__2026-12-27"]["submitted_S8"] = True
+
+    upcoming_targets_and_times_for_payload_computation["Target_25__2026-12-28"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_25__2026-12-28"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_25__2026-12-28"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_25__2026-12-28"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_25__2026-12-28"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_25__2026-12-28"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_25__2026-12-28"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_25__2026-12-28"]["submitted_S8"] = True
+
+    upcoming_targets_and_times_for_payload_computation["Target_26__2026-12-29"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_26__2026-12-29"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_26__2026-12-29"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_26__2026-12-29"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_26__2026-12-29"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_26__2026-12-29"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_26__2026-12-29"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_26__2026-12-29"]["submitted_S8"] = True
+
+    upcoming_targets_and_times_for_payload_computation["Target_27__2026-12-30"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_27__2026-12-30"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_27__2026-12-30"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_27__2026-12-30"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_27__2026-12-30"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_27__2026-12-30"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_27__2026-12-30"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_27__2026-12-30"]["submitted_S8"] = True
+
+    upcoming_targets_and_times_for_payload_computation["Target_28__2026-12-31"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_28__2026-12-31"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_28__2026-12-31"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_28__2026-12-31"]["submitted_S4"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_28__2026-12-31"]["submitted_S5"] = True
+
+    upcoming_targets_and_times_for_payload_computation["Target_29__2027-01-01"]["submitted_S1"] = True
 
     
 
