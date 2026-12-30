@@ -356,6 +356,262 @@ def _slice_complete_96_series(
   return s_day, is_complete
 
 
+ENERGY_CHARTS_PRICE_URL = "https://api.energy-charts.info/price"
+ENERGY_CHARTS_BZN_DEFAULTS = {
+    "SDAC": "DE-LU",
+}
+
+EXAA_TRADING_RESULTS_URL = "https://www.exaa.at/data/trading-results"
+EXAA_MARKET = "DE"
+EXAA_AUCTION = "grey"
+_EXAA_Q_PRODUCT_RE = re.compile(r"^Q(\d{1,2})_([1-4])$")
+_EXAA_Q_TEXT_RE = re.compile(r"\((\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\)")
+
+
+def _resolve_energy_charts_bzn(market_name: str) -> str:
+  """Liefert die Energy-Charts-Bidding-Zone (bzn) für einen Marktnamen."""
+  key = str(market_name).strip().upper()
+  if key not in ENERGY_CHARTS_BZN_DEFAULTS:
+    raise ValueError(
+        f"Unbekannter Markt für Energy-Charts-Fallback: {market_name!r}"
+    )
+  # Optional per Umgebungsvariable überschreibbar, z. B. ENERGY_CHARTS_BZN_EXAA=AT
+  override = os.getenv(f"ENERGY_CHARTS_BZN_{key}", "").strip()
+  return override or ENERGY_CHARTS_BZN_DEFAULTS[key]
+
+
+def _series_gap_reason(series: pd.Series) -> str:
+  """Beschreibt, warum eine 96er-Tagesreihe als unvollständig gilt."""
+  if len(series) != 96:
+    return f"Länge={len(series)} statt 96"
+  missing = int(series.isna().sum())
+  if missing:
+    return f"NaNs={missing}"
+  return "unvollständig"
+
+
+def _fetch_energy_charts_day_ahead_96(
+    *,
+    market_name: str,
+    target_start_utc: pd.Timestamp,
+    target_end_utc: pd.Timestamp,
+    idx_96_utc: pd.DatetimeIndex,
+    timeout: float = 30.0,
+) -> pd.Series:
+  """Lädt Day-Ahead-Preise für das Ziel-Zeitfenster von der Energy-Charts API.
+
+  Endpoint: https://api.energy-charts.info/price?bzn=DE-LU&start=...&end=...
+  Antwort: zwei synchronisierte Arrays `unix_seconds` und `price` (EUR/MWh).
+  Die Serie wird auf `idx_96_utc` (96 Viertelstunden in UTC) ausgerichtet.
+  """
+  bzn = _resolve_energy_charts_bzn(market_name)
+  # Etwas breiter anfragen, damit der lokale Berliner Kalendertag (der in UTC
+  # bis 23:00 des Vortags zurückreicht) vollständig abgedeckt ist.
+  start_date = (target_start_utc - timedelta(days=1)).date()
+  end_date = (target_end_utc + timedelta(days=1)).date()
+  params = {
+      "bzn": bzn,
+      "start": start_date.isoformat(),
+      "end": end_date.isoformat(),
+  }
+  response = requests.get(ENERGY_CHARTS_PRICE_URL, params=params, timeout=timeout)
+  response.raise_for_status()
+  try:
+    data = response.json()
+  except ValueError as exc:
+    raise ValueError(
+        "Energy-Charts API lieferte keine gültige JSON-Antwort "
+        f"(HTTP {getattr(response, 'status_code', '?')})."
+    ) from exc
+
+  if not isinstance(data, dict):
+    raise ValueError("Energy-Charts API lieferte ein unerwartetes JSON-Format.")
+
+  unix_seconds = data.get("unix_seconds")
+  prices = data.get("price")
+  if not isinstance(unix_seconds, list) or not isinstance(prices, list):
+    raise ValueError(
+        "Energy-Charts API Antwort enthält nicht die Arrays "
+        "'unix_seconds' und 'price'."
+    )
+  if len(unix_seconds) != len(prices):
+    raise ValueError(
+        "Energy-Charts API: 'unix_seconds' und 'price' haben unterschiedliche "
+        f"Längen ({len(unix_seconds)} vs. {len(prices)})."
+    )
+  if not unix_seconds:
+    raise ValueError("Energy-Charts API lieferte eine leere Preissequenz.")
+
+  timestamps = pd.to_datetime(unix_seconds, unit="s", utc=True)
+  values = pd.to_numeric(pd.Series(prices), errors="coerce").to_numpy(dtype=float)
+  series_all = pd.Series(values, index=timestamps, dtype="float64")
+  series_all = (
+      series_all[~series_all.index.duplicated(keep="first")]
+      .sort_index()
+  )
+  return series_all.reindex(idx_96_utc)
+
+
+def _get_energy_charts_fallback_96(
+    *,
+    label: str,
+    market_name: str,
+    target_label: str,
+    reason: str,
+    target_start_utc: pd.Timestamp,
+    target_end_utc: pd.Timestamp,
+    idx_96_utc: pd.DatetimeIndex,
+) -> pd.Series:
+  """Holt eine vollständige 96er-Serie von Energy-Charts und loggt die Quelle."""
+  bzn = _resolve_energy_charts_bzn(market_name)
+  start_date = (target_start_utc - timedelta(days=1)).date()
+  end_date = (target_end_utc + timedelta(days=1)).date()
+  print(
+      f"[{label}] ENTSO-E wird für {target_label} nicht genutzt: {reason}. "
+      f"Frage Energy-Charts API (Fraunhofer ISE) ab: bzn={bzn}, "
+      f"start={start_date}, end={end_date}."
+  )
+  series = _fetch_energy_charts_day_ahead_96(
+      market_name=market_name,
+      target_start_utc=target_start_utc,
+      target_end_utc=target_end_utc,
+      idx_96_utc=idx_96_utc,
+  )
+  if len(series) != 96 or series.isna().any():
+    raise ValueError(
+        "Energy-Charts lieferte keine vollständige 96er-Serie für "
+        f"{target_label} ({_series_gap_reason(series)})."
+    )
+  print(
+      f"[{label}] ENERGY-CHARTS FALLBACK AKTIV: nutze 96 {market_name}-Werte "
+      f"für {target_label} von der Energy-Charts API (Fraunhofer ISE, "
+      f"bzn={bzn}) statt von ENTSO-E."
+  )
+  return series
+
+
+def _exaa_quarter_slot(item: dict) -> int:
+  """Liefert den 0-basierten 15-Minuten-Slot eines EXAA-Viertelstundenprodukts."""
+  product = str(item.get("Product", "")).strip().upper()
+  match = _EXAA_Q_PRODUCT_RE.match(product)
+  if match:
+    hour = int(match.group(1))
+    quarter = int(match.group(2))
+    slot = (hour - 1) * 4 + (quarter - 1)
+    if 0 <= slot < 96:
+      return slot
+  text = str(item.get("ProductText", ""))
+  match = _EXAA_Q_TEXT_RE.search(text)
+  if match:
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    slot = (hour * 60 + minute) // 15
+    if 0 <= slot < 96:
+      return slot
+  raise ValueError(f"EXAA-Viertelstundenprodukt nicht erkennbar: {item!r}")
+
+
+def _parse_exaa_quarter_hour_items(items: list) -> list[float]:
+  """Ordnet EXAA-Viertelstundenprodukte den 96 Slots zu und prüft Vollständigkeit."""
+  if not isinstance(items, list) or not items:
+    raise ValueError("EXAA-Website lieferte keine Viertelstundenprodukte.")
+  slots: dict[int, float] = {}
+  for item in items:
+    if not isinstance(item, dict):
+      raise ValueError("EXAA-Website lieferte ein unerwartetes Produktformat.")
+    slot = _exaa_quarter_slot(item)
+    if slot in slots:
+      raise ValueError(f"EXAA-Website lieferte Slot {slot} doppelt.")
+    try:
+      price = float(item.get("Price"))
+    except (TypeError, ValueError):
+      price = float("nan")
+    if not math.isfinite(price):
+      price = float("nan")
+    slots[slot] = price
+  missing = sorted(set(range(96)) - set(slots))
+  if missing:
+    raise ValueError(f"EXAA-Website lieferte nur {len(slots)} von 96 Slots.")
+  return [slots[slot] for slot in range(96)]
+
+
+def _fetch_exaa_day_ahead_96(
+    *,
+    target_start_utc: pd.Timestamp,
+    target_end_utc: pd.Timestamp,
+    idx_96_utc: pd.DatetimeIndex,
+    timeout: float = 30.0,
+) -> pd.Series:
+  """Lädt 96 Viertelstundenpreise für DE von der offiziellen EXAA-Website."""
+  delivery_day = target_start_utc.tz_convert("Europe/Berlin").date().isoformat()
+  index_response = requests.get(EXAA_TRADING_RESULTS_URL, timeout=timeout)
+  index_response.raise_for_status()
+  try:
+    index_data = index_response.json()
+  except ValueError as exc:
+    raise ValueError("EXAA-Website lieferte keine gültige JSON-Übersicht.") from exc
+  days = index_data.get("days") if isinstance(index_data, dict) else None
+  if not isinstance(days, list):
+    raise ValueError("EXAA-Website-Übersicht enthält keine Tagesliste.")
+  if delivery_day not in days:
+    available = ", ".join(str(day) for day in days) or "keine"
+    raise ValueError(
+        f"EXAA-Website führt Liefertag {delivery_day} derzeit nicht "
+        f"(verfügbar: {available})."
+    )
+  params = {
+      "delivery_day": delivery_day,
+      "market": EXAA_MARKET,
+      "auction": EXAA_AUCTION,
+  }
+  response = requests.get(EXAA_TRADING_RESULTS_URL, params=params, timeout=timeout)
+  response.raise_for_status()
+  try:
+    payload = response.json()
+  except ValueError as exc:
+    raise ValueError("EXAA-Website lieferte keine gültige JSON-Antwort.") from exc
+  data = payload.get("data") if isinstance(payload, dict) else None
+  if not isinstance(data, dict):
+    raise ValueError("EXAA-Website-Antwort enthält kein Datenobjekt.")
+  values = _parse_exaa_quarter_hour_items(data.get("q"))
+  return pd.Series(values, index=idx_96_utc, dtype="float64")
+
+
+def _get_exaa_fallback_96(
+    *,
+    label: str,
+    market_name: str,
+    target_label: str,
+    reason: str,
+    target_start_utc: pd.Timestamp,
+    target_end_utc: pd.Timestamp,
+    idx_96_utc: pd.DatetimeIndex,
+) -> pd.Series:
+  """Holt eine vollständige 96er-Serie von der offiziellen EXAA-Website und loggt sie."""
+  delivery_day = target_start_utc.tz_convert("Europe/Berlin").date().isoformat()
+  print(
+      f"[{label}] ENTSO-E wird für {target_label} nicht genutzt: {reason}. "
+      f"Frage offizielle EXAA-Website ab: market={EXAA_MARKET}, "
+      f"auction={EXAA_AUCTION}, delivery_day={delivery_day}."
+  )
+  series = _fetch_exaa_day_ahead_96(
+      target_start_utc=target_start_utc,
+      target_end_utc=target_end_utc,
+      idx_96_utc=idx_96_utc,
+  )
+  if len(series) != 96 or series.isna().any():
+    raise ValueError(
+        "EXAA-Website lieferte keine vollständige 96er-Serie für "
+        f"{target_label} ({_series_gap_reason(series)})."
+    )
+  print(
+      f"[{label}] EXAA-WEBSITE FALLBACK AKTIV: nutze 96 {market_name}-Werte "
+      f"für {target_label} von der offiziellen EXAA-Website "
+      f"(market={EXAA_MARKET}, auction={EXAA_AUCTION}) statt von ENTSO-E."
+  )
+  return series
+
+
 def _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
     *,
     api_key: str,
@@ -370,7 +626,16 @@ def _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
     prev_end_utc: pd.Timestamp,
     fallback_series: pd.Series | None = None,
 ) -> dict[int, float]:
-  """Lädt 96 PT15M-Werte für das Ziel-Zeitfenster; bei != 96 Zeitstempeln wird der Vortag genutzt."""
+  """Lädt 96 PT15M-Werte für das Ziel-Zeitfenster.
+
+  Fallback-Kette:
+    1. ENTSO-E für den Zieltag
+    2. Markt-Fallback für den Zieltag, falls die ENTSO-E-Preissequenz fehlt
+       oder unvollständig ist: Energy-Charts für SDAC, offizielle
+       EXAA-Website für EXAA
+    3. ENTSO-E für den Vortag
+    4. optional übergebene fallback_series
+  """
   idx_96_utc = pd.date_range(
       target_start_utc,
       target_end_utc,
@@ -386,6 +651,10 @@ def _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
       inclusive="left",
   )
 
+  rows: dict[pd.Timestamp, float] = {}
+  s_prices = pd.Series(index=idx_96_utc, dtype="float64")
+  entsoe_failure_reason: str | None = None
+
   try:
     raw = EntsoeRawClient(api_key=api_key)
     xml_bytes = raw.query_day_ahead_prices(
@@ -395,13 +664,53 @@ def _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
     )
     rows = _extract_pt15m_prices_from_xml(xml_bytes, seq=seq)
     s_prices, target_ok = _slice_complete_96_series(rows, idx_96_utc)
+    if target_ok:
+      return {step: float(s_prices.iloc[step - 1]) for step in range(1, 97)}
 
-    if not target_ok:
-      print(
-          f"[{label}] WARNUNG: Unvollständige 96er-Serie für {target_label} "
-          f"(Länge={len(s_prices)}, NaNs={int(s_prices.isna().sum())}) -> "
-          f"versuche Vortag {prev_label}."
-      )
+    print(
+        f"[{label}] WARNUNG: Unvollständige 96er-Serie für {target_label} "
+        f"(Länge={len(s_prices)}, NaNs={int(s_prices.isna().sum())})."
+    )
+  except Exception as exc:
+    entsoe_failure_reason = f"ENTSO-E-Abruf fehlgeschlagen: {exc}"
+    rows = {}
+    s_prices = pd.Series(index=idx_96_utc, dtype="float64")
+    print(f"[{label}] WARNUNG: {entsoe_failure_reason}")
+
+  # 2) Markt-Fallback für den Zieltag (erkannte fehlende Sequenz)
+  if market_name == "EXAA":
+    market_fallback = _get_exaa_fallback_96
+    fallback_name = "EXAA-Website-Fallback"
+  else:
+    market_fallback = _get_energy_charts_fallback_96
+    fallback_name = "Energy-Charts-Fallback"
+  market_fallback_error: str | None = None
+  try:
+    reason = entsoe_failure_reason or (
+        f"Preissequenz fehlt oder ist unvollständig ({_series_gap_reason(s_prices)})"
+    )
+    fallback_series_target = market_fallback(
+        label=label,
+        market_name=market_name,
+        target_label=target_label,
+        reason=reason,
+        target_start_utc=target_start_utc,
+        target_end_utc=target_end_utc,
+        idx_96_utc=idx_96_utc,
+    )
+    return {
+        step: float(fallback_series_target.iloc[step - 1]) for step in range(1, 97)
+    }
+  except Exception as exc:
+    market_fallback_error = str(exc)
+    print(
+        f"[{label}] WARNUNG: {fallback_name} fehlgeschlagen ({exc}) "
+        f"-> versuche Vortag {prev_label} über ENTSO-E."
+    )
+
+  # 3) Vortag über ENTSO-E
+  if entsoe_failure_reason is None:
+    try:
       s_prev, prev_ok = _slice_complete_96_series(rows, prev_idx_96_utc)
       if not prev_ok:
         prev_xml_bytes = raw.query_day_ahead_prices(
@@ -412,51 +721,54 @@ def _fetch_entsoe_day_ahead_96_with_prev_day_fallback(
         prev_rows = _extract_pt15m_prices_from_xml(prev_xml_bytes, seq=seq)
         s_prev, prev_ok = _slice_complete_96_series(prev_rows, prev_idx_96_utc)
 
-      if not prev_ok:
-        if not rows:
-          raise ValueError(
-              f"Keine PT15M-{market_name}-Werte (seq={seq}) von ENTSO-E für "
-              f"{target_label} oder Vortag {prev_label} erhalten."
-          )
-        raise ValueError(
-            f"Unvollständige 96er-Serie für {target_label} "
-            f"(Länge={len(s_prices)}, NaNs={int(s_prices.isna().sum())}) "
-            f"und auch für Vortag {prev_label} "
-            f"(Länge={len(s_prev)}, NaNs={int(s_prev.isna().sum())})."
+      if prev_ok:
+        print(
+            f"[{label}] FALLBACK AKTIV: nutze 96 {market_name}-Werte vom Vortag "
+            f"{prev_label} von ENTSO-E statt {target_label}."
         )
+        return {step: float(s_prev.iloc[step - 1]) for step in range(1, 97)}
 
       print(
-          f"[{label}] Fallback aktiv: nutze 96 {market_name}-Werte vom Vortag "
-          f"{prev_label} statt {target_label}."
+          f"[{label}] WARNUNG: Auch Vortag {prev_label} unvollständig "
+          f"(Länge={len(s_prev)}, NaNs={int(s_prev.isna().sum())})."
       )
-      s_prices = s_prev
+    except Exception as exc:
+      print(f"[{label}] WARNUNG: ENTSO-E-Vortag-Abruf fehlgeschlagen ({exc}).")
 
-  except Exception as exc:
-    if fallback_series is not None and not fallback_series.empty:
-      print(
-          f"[{label}] WARNUNG: ENTSO-E fehlgeschlagen ({exc}) -> nutze"
-          " fallback_series."
-      )
-      fb = fallback_series.copy()
-      fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
-      s_prices = (
-          fb[~fb.index.duplicated(keep="first")]
-          .sort_index()
-          .reindex(idx_96_utc)
-          .ffill()
-          .bfill()
-      )
-      if s_prices.isna().any() or len(s_prices) != 96:
-        raise RuntimeError(
-            "Auch fallback_series lieferte keine vollständigen 96 Werte für"
-            f" {target_label}."
-        ) from exc
-    else:
+  # 4) Optional übergebene fallback_series
+  if fallback_series is not None and not fallback_series.empty:
+    print(
+        f"[{label}] WARNUNG: ENTSO-E und Markt-Fallback fehlgeschlagen -> "
+        "nutze fallback_series."
+    )
+    fb = fallback_series.copy()
+    fb.index = pd.DatetimeIndex(fb.index).tz_convert("UTC")
+    s_prices = (
+        fb[~fb.index.duplicated(keep="first")]
+        .sort_index()
+        .reindex(idx_96_utc)
+        .ffill()
+        .bfill()
+    )
+    if s_prices.isna().any() or len(s_prices) != 96:
       raise RuntimeError(
-          f"ENTSO-E {label} Abruf für {target_label} fehlgeschlagen: {exc}"
-      ) from exc
+          "Auch fallback_series lieferte keine vollständigen 96 Werte für"
+          f" {target_label}."
+      )
+    return {step: float(s_prices.iloc[step - 1]) for step in range(1, 97)}
 
-  return {step: float(s_prices.iloc[step - 1]) for step in range(1, 97)}
+  if entsoe_failure_reason is not None:
+    raise RuntimeError(
+        f"ENTSO-E {label} Abruf für {target_label} fehlgeschlagen: "
+        f"{entsoe_failure_reason}. {fallback_name} fehlgeschlagen: "
+        f"{market_fallback_error}."
+    )
+  raise RuntimeError(
+      f"Unvollständige 96er-Serie für {target_label} "
+      f"(Länge={len(s_prices)}, NaNs={int(s_prices.isna().sum())}) "
+      f"und auch für Vortag {prev_label}. "
+      f"{fallback_name} fehlgeschlagen: {market_fallback_error}."
+  )
 
 
 def get__price_sdac_d_7__eur_pro_mwh(

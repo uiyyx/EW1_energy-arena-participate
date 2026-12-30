@@ -94,6 +94,24 @@ def target_window(target_start_str: str, offset_days: int) -> tuple[pd.Timestamp
 class SdacExaaPrevDayFallbackTests(unittest.TestCase):
     TARGET_START = "2026-12-23T00:00:00+01:00"
 
+    def setUp(self):
+        # These tests cover the ENTSO-E previous-day path. Disable the newer
+        # market fallbacks so no live HTTP request is made.
+        self._ec_patcher = patch.object(
+            mod,
+            "_get_energy_charts_fallback_96",
+            side_effect=RuntimeError("Energy-Charts disabled in test"),
+        )
+        self._ec_patcher.start()
+        self.addCleanup(self._ec_patcher.stop)
+        self._exaa_patcher = patch.object(
+            mod,
+            "_get_exaa_fallback_96",
+            side_effect=RuntimeError("EXAA-Website disabled in test"),
+        )
+        self._exaa_patcher.start()
+        self.addCleanup(self._exaa_patcher.stop)
+
     def _run_with_mock_xml(self, fn, responses):
         mock_client = Mock()
         if isinstance(responses, list):

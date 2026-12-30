@@ -170,6 +170,43 @@ Provides:
 
 This is the built-in baseline model logic used by the starter flow.
 
+## Price fallback when ENTSO-E data is missing
+
+`02_compute_payload.py` loads DE-LU quarter-hour prices for SDAC and EXAA from
+ENTSO-E. If ENTSO-E does not return a complete 96-value series for the target
+day (empty, truncated, or containing NaN values), or if the request fails, the
+code uses this fallback chain:
+
+1. Market fallback for the target day
+2. Previous day from ENTSO-E
+3. Optional `fallback_series` argument
+
+The market fallback depends on the market:
+
+- **SDAC:** Energy-Charts API (Fraunhofer ISE), endpoint
+  `https://api.energy-charts.info/price`, arrays `unix_seconds` and `price` in
+  EUR/MWh, bidding zone `DE-LU`.
+- **EXAA:** Official EXAA website, endpoint
+  `https://www.exaa.at/data/trading-results`, market `DE`, auction `grey`
+  (`EXAA Spot Grey Power`), quarter-hour products (`Viertelstundenprodukte`).
+  Energy-Charts is not used for EXAA because it does not provide EXAA prices.
+
+Logs state why ENTSO-E was skipped and which source supplied the prices:
+
+- `ENTSO-E wird für ... nicht genutzt: Preissequenz fehlt oder ist unvollständig ...`
+- `ENERGY-CHARTS FALLBACK AKTIV ...` or `EXAA-WEBSITE FALLBACK AKTIV ...`
+- `WARNUNG: ...-Fallback fehlgeschlagen ... -> versuche Vortag ... über ENTSO-E.`
+
+The EXAA website only lists a few recent delivery days (usually the current and
+next day). For older target days the EXAA fallback fails with a clear message,
+and the code continues with the previous-day ENTSO-E fallback. This is expected.
+
+Offline tests for the fallbacks:
+
+```bash
+python -m unittest tests.test_energy_charts_fallback tests.test_exaa_website_fallback tests.test_sdac_exaa_prev_day_fallback
+```
+
 ### Daylight-saving time
 
 The starter validates historical data against the reference day's own local
