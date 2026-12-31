@@ -282,8 +282,23 @@ def main(): # find first possible target, initiate clock, check for outstanding 
 
     upcoming_targets_and_times_for_payload_computation["Target_29__2027-01-01"]["submitted_S1"] = True
     upcoming_targets_and_times_for_payload_computation["Target_29__2027-01-01"]["submitted_S2"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_29__2027-01-01"]["submitted_S3"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_29__2027-01-01"]["submitted_S4"] = True 
+    upcoming_targets_and_times_for_payload_computation["Target_29__2027-01-01"]["submitted_S5"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_29__2027-01-01"]["submitted_S6"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_29__2027-01-01"]["submitted_S7"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_29__2027-01-01"]["submitted_S8"] = True
 
     upcoming_targets_and_times_for_payload_computation["Target_30__2027-01-02"]["submitted_S1"] = True
+    upcoming_targets_and_times_for_payload_computation["Target_30__2027-01-02"]["submitted_S2"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_30__2027-01-02"]["submitted_S3"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_30__2027-01-02"]["submitted_S4"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_30__2027-01-02"]["submitted_S5"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_30__2027-01-02"]["submitted_S6"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_30__2027-01-02"]["submitted_S7"] = True
+    #upcoming_targets_and_times_for_payload_computation["Target_30__2027-01-02"]["submitted_S8"] = True
+
+    upcoming_targets_and_times_for_payload_computation["Target_31__2027-01-03"]["submitted_S1"] = True
 
 
     
